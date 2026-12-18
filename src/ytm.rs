@@ -75,6 +75,11 @@ pub fn download(id: &str) -> Option<std::path::PathBuf> {
     if path.metadata().is_ok_and(|m| m.len() > 10_000) {
         return Some(path);
     }
+    // YouTube's player script changes faster than the native extractor can
+    // follow; yt-dlp, when present, is the reliable way to the audio.
+    if let Some(file) = download_with_ytdlp(id, &dir) {
+        return Some(file);
+    }
     let (url, ua) = stream(id)?;
     let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).user_agent(ua).build().ok()?;
     // googlevideo serves these clients in ranged chunks only.
@@ -150,4 +155,35 @@ mod clients {
             }
         }
     }
+}
+
+
+/// `yt-dlp.exe` next to Monet, in `%APPDATA%\Monet`, or on the PATH.
+fn ytdlp() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("yt-dlp.exe"));
+    }
+    if let Some(app) = std::env::var_os("APPDATA") {
+        candidates.push(std::path::Path::new(&app).join("Monet").join("yt-dlp.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists()).or_else(|| {
+        std::env::var_os("PATH")?.to_str()?.split(';').map(|d| std::path::Path::new(d).join("yt-dlp.exe")).find(|p| p.exists())
+    })
+}
+
+fn download_with_ytdlp(id: &str, dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let exe = ytdlp()?;
+    let out = dir.join(format!("{id}.m4a"));
+    let status = std::process::Command::new(exe)
+        .args(["-f", "140/bestaudio[ext=m4a]", "--no-playlist", "--no-progress", "--quiet", "-o"])
+        .arg(&out)
+        .arg(format!("https://music.youtube.com/watch?v={id}"))
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .status()
+        .ok()?;
+    (status.success() && out.metadata().is_ok_and(|m| m.len() > 10_000)).then_some(out)
 }
