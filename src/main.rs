@@ -5,7 +5,9 @@ mod hook;
 mod icons;
 mod launcher;
 mod media;
+mod motion;
 mod notifications;
+mod shade;
 mod shell;
 mod system;
 mod theme;
@@ -29,6 +31,7 @@ fn main() -> eframe::Result {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             shell::restore_taskbar();
+            system::reset_display();
             previous(info);
         }));
     }

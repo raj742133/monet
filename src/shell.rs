@@ -231,3 +231,36 @@ pub fn force_foreground(title: &str) -> bool {
         ok
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    Shutdown,
+}
+
+/// Carries out a power action. With MONET_DRYRUN set it is only logged (tests).
+pub fn power(action: Power) {
+    if std::env::var_os("MONET_DRYRUN").is_some() {
+        let _ = std::fs::write(std::env::temp_dir().join("monet-power.log"), format!("{action:?}"));
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let shutdown = |args: &[&str]| {
+        let _ = std::process::Command::new("shutdown").args(args).creation_flags(0x0800_0000).spawn();
+    };
+    match action {
+        Power::Lock => lock(),
+        // SAFETY: plain calls.
+        Power::Sleep => unsafe {
+            let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+        },
+        Power::SignOut => unsafe {
+            let _ = windows::Win32::System::Shutdown::ExitWindowsEx(windows::Win32::System::Shutdown::EWX_LOGOFF, windows::Win32::System::Shutdown::SHUTDOWN_REASON(0));
+        },
+        Power::Restart => shutdown(&["/r", "/t", "0"]),
+        Power::Shutdown => shutdown(&["/s", "/t", "0"]),
+    }
+}

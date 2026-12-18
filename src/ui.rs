@@ -57,6 +57,9 @@ pub struct App {
     seen_notes: Option<std::collections::HashSet<u32>>,
     headsup: Option<(crate::notifications::Item, Instant)>,
     dock_styled: bool,
+    power_open: bool,
+    power_armed: Option<shell::Power>,
+    tint: (u64, Option<Palette>),
     icon_loader: Option<crate::icons::Icons>,
 }
 
@@ -123,6 +126,9 @@ impl App {
             seen_notes: None,
             headsup: None,
             dock_styled: false,
+            power_open: std::env::var_os("MONET_POWER").is_some(),
+            power_armed: None,
+            tint: (u64::MAX, None),
             icon_loader: Some(crate::icons::Icons::start(ctx.clone())),
         }
     }
@@ -172,6 +178,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::hook::stop();
+        crate::system::reset_display();
         if self.hide_taskbar {
             shell::restore_taskbar();
         }
@@ -832,7 +839,7 @@ impl App {
     fn panel(&mut self, ctx: &egui::Context, shade: f32) {
         let p = self.pal();
         let (sw, sh) = screen(ctx);
-        let (w, h) = (400.0, sh - 24.0);
+        let (w, h) = (440.0, sh - 24.0);
         let ease = 1.0 - (1.0 - shade).powi(3);
         let x = sw - w - 8.0 + (1.0 - ease) * (w + 24.0);
         let snapshot = self.notes.state.lock().map(|s| s.clone()).unwrap_or_default();
@@ -864,6 +871,10 @@ impl App {
         }
         let icons: Vec<Option<TextureHandle>> = groups.iter().map(|g| self.app_icon(ctx, &g.0)).collect();
         let cover = self.covers.1.clone();
+        let tint = self.media_tint(&now);
+        let mut power_open = self.power_open;
+        let mut power_armed = self.power_armed;
+        let mut power_run: Option<shell::Power> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-panel"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             let ctx = &ctx;
@@ -883,47 +894,59 @@ impl App {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
                 let r = ui.max_rect().shrink(6.0);
                 for k in 1..=3 {
-                    ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(34 + k * 2), Color32::from_black_alpha(12));
+                    ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(36 + k * 2), Color32::from_black_alpha(12));
                 }
-                ui.painter().rect_filled(r, CornerRadius::same(34), p.surface);
-                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(18.0, 20.0))));
+                ui.painter().rect_filled(r, CornerRadius::same(36), p.container_low);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(20.0, 22.0))));
                 inner.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    // Header: clock and date, settings and lock.
-                    let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::hover());
-                    ui.painter().text(head.left_top() + Vec2::new(4.0, -4.0), Align2::LEFT_TOP, clock_text(), FontId::proportional(44.0), p.on_surface);
-                    ui.painter().text(head.left_top() + Vec2::new(6.0, 48.0), Align2::LEFT_TOP, date_text(), FontId::proportional(13.0), p.on_variant);
-                    for (k, (glyph, tip)) in [("\u{E713}", "Settings"), ("\u{E72E}", "Lock")].into_iter().enumerate() {
-                        let c = Pos2::new(head.right() - 22.0 - k as f32 * 50.0, head.top() + 24.0);
-                        let b = Rect::from_center_size(c, Vec2::splat(42.0));
-                        let resp = ui.interact(b, Id::new(("head", k)), Sense::click());
-                        ui.painter().circle_filled(c, 21.0, if resp.hovered() { p.primary_container } else { p.container_high });
-                        ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(16.0), p.on_primary_container);
-                        if resp.clicked() {
-                            if k == 0 { shell::open("ms-settings:") } else { shell::lock() }
-                            close = true;
-                        }
-                        resp.on_hover_text(tip);
+                    let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
+                    let (settings, power) = crate::shade::header(ui, &p, &st, &clock_text(), &date_text());
+                    if settings {
+                        shell::open("ms-settings:");
+                        close = true;
                     }
-                    ui.add_space(14.0);
-                    quick_tiles(ui, &p, &self.system);
+                    if power {
+                        power_open = !power_open;
+                        power_armed = None;
+                    }
+                    ui.add_space(16.0);
+                    if power_open {
+                        let (run, back) = crate::shade::power_sheet(ui, &p, &mut power_armed);
+                        if back {
+                            power_open = false;
+                        }
+                        if let Some(action) = run {
+                            power_run = Some(action);
+                        }
+                        return;
+                    }
+                    crate::shade::quick_settings(ui, &p, &self.system);
                     if now.active {
-                        ui.add_space(10.0);
-                        media_card(ui, &p, &now, cover.as_ref(), &mut send);
+                        ui.add_space(12.0);
+                        crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
                     }
-                    ui.add_space(18.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-                    ui.painter().text(row.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, "Notifications", FontId::proportional(15.0), p.on_surface);
-                    if !snapshot.items.is_empty() {
-                        let b = Rect::from_min_size(Pos2::new(row.right() - 86.0, row.top()), Vec2::new(86.0, 28.0));
-                        let resp = ui.interact(b, Id::new("clear"), Sense::click());
-                        ui.painter().rect_filled(b, CornerRadius::same(14), if resp.hovered() { p.primary } else { p.primary_container });
-                        ui.painter().text(b.center(), Align2::CENTER_CENTER, "Clear all", FontId::proportional(12.5), if resp.hovered() { p.on_primary } else { p.on_primary_container });
+                    ui.add_space(20.0);
+                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+                    ui.painter().text(row.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Notifications", crate::shade::bold(18.0), p.on_surface);
+                    // Android 16's pill buttons.
+                    let mut x = row.right();
+                    for (label, key) in [("Clear all", "clear"), ("Manage", "manage")] {
+                        if key == "clear" && snapshot.items.is_empty() {
+                            continue;
+                        }
+                        let w = ui.painter().layout_no_wrap(label.into(), crate::shade::medium(12.5), p.on_surface).size().x + 28.0;
+                        let b = Rect::from_min_size(Pos2::new(x - w, row.top()), Vec2::new(w, 32.0));
+                        x -= w + 8.0;
+                        let resp = ui.interact(b, Id::new(("pill", key)), Sense::click());
+                        let (fill, ink) = if key == "clear" { (p.primary, p.on_primary) } else { (p.container_highest, p.on_surface) };
+                        ui.painter().rect_filled(b, CornerRadius::same(16), if resp.hovered() { crate::shade::mix(fill, ink, 0.1) } else { fill });
+                        ui.painter().text(b.center(), Align2::CENTER_CENTER, label, crate::shade::medium(12.5), ink);
                         if resp.clicked() {
-                            clear = true;
+                            if key == "clear" { clear = true } else { shell::open("ms-settings:notifications"); close = true }
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     if !snapshot.allowed {
                         ui.label(egui::RichText::new("Allow notification access: Windows Settings > Privacy > Notifications.").color(p.on_variant));
                         if ui.button("Open settings").clicked() {
@@ -938,12 +961,19 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for (g, (app, items)) in groups.iter().enumerate() {
                             notification_group(ui, ctx, &p, app, items, icons[g].as_ref(), &mut dismiss, &mut open_app);
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                         }
                     });
                 });
             });
         });
+        self.power_open = power_open;
+        self.power_armed = power_armed;
+        if let Some(action) = power_run {
+            close = true;
+            self.power_open = false;
+            shell::power(action);
+        }
         for id in dismiss {
             self.notes.dismiss(id);
         }
@@ -964,6 +994,17 @@ impl App {
             self.panel_open = false;
             self.panel_closed_at = Instant::now();
         }
+    }
+
+    /// Material You colours from the album art (Android tints its media player so).
+    fn media_tint(&mut self, now: &crate::media::NowPlaying) -> Palette {
+        if self.tint.0 != now.cover_id {
+            self.tint = (now.cover_id, now.cover.as_ref().and_then(|b| theme::image_seed(b)).map(|seed| {
+                let (light, dark) = theme::palettes(seed);
+                if self.dark { dark } else { light }
+            }));
+        }
+        self.tint.1.unwrap_or_else(|| self.pal())
     }
 
     /// The Start-menu entry whose name best matches an app's display name.
@@ -1075,37 +1116,6 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
     }
 }
 
-/// The shade's media card: cover, title, transport.
-fn media_card(ui: &mut egui::Ui, p: &Palette, now: &crate::media::NowPlaying, cover: Option<&TextureHandle>, send: &mut Vec<Cmd>) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(26), p.primary_container);
-    let art = Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::splat(60.0));
-    match cover {
-        Some(t) => {
-            egui::Image::new(t).corner_radius(16).paint_at(ui, art);
-        }
-        None => {
-            ui.painter().rect_filled(art, CornerRadius::same(16), p.primary);
-            ui.painter().text(art.center(), Align2::CENTER_CENTER, "\u{E8D6}", icon_font(24.0), p.on_primary);
-        }
-    }
-    let tx = art.right() + 12.0;
-    ui.painter().text(Pos2::new(tx, rect.top() + 18.0), Align2::LEFT_TOP, clip(&now.title, 20), FontId::proportional(14.5), p.on_primary_container);
-    ui.painter().text(Pos2::new(tx, rect.top() + 40.0), Align2::LEFT_TOP, clip(&now.artist, 24), FontId::proportional(12.0), p.on_primary_container.gamma_multiply(0.75));
-    for (k, (glyph, cmd)) in [("\u{E892}", Cmd::Prev), (if now.playing { "\u{E769}" } else { "\u{E768}" }, Cmd::PlayPause), ("\u{E893}", Cmd::Next)].into_iter().enumerate() {
-        let c = Pos2::new(rect.right() - 112.0 + k as f32 * 40.0, rect.center().y);
-        let big = k == 1;
-        let b = Rect::from_center_size(c, Vec2::splat(if big { 40.0 } else { 32.0 }));
-        let resp = ui.interact(b, Id::new(("mc", k)), Sense::click());
-        if big || resp.hovered() {
-            ui.painter().circle_filled(c, b.width() / 2.0, if big { p.primary } else { p.on_primary_container.gamma_multiply(0.12) });
-        }
-        ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(if big { 16.0 } else { 14.0 }), if big { p.on_primary } else { p.on_primary_container });
-        if resp.clicked() {
-            send.push(cmd);
-        }
-    }
-}
 
 /// A Material plain tooltip above the hovered dock item.
 fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {
@@ -1163,65 +1173,6 @@ fn dot(ui: &egui::Ui, at: Pos2, count: usize, p: &Palette) {
     ui.painter().text(at, Align2::CENTER_CENTER, if count > 9 { "9+".to_owned() } else { count.to_string() }, FontId::proportional(10.0), p.on_primary);
 }
 
-fn quick_tiles(ui: &mut egui::Ui, p: &Palette, sys: &crate::system::System) {
-    use crate::system::Cmd as S;
-    let st = sys.state.lock().map(|s| *s).unwrap_or_default();
-    let full = ui.available_width();
-    let gap = 8.0;
-    // Toggle tiles: filled with the primary colour when on, as Android's are.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-        let w = (full - gap) / 2.0;
-        for (name, glyph, on, cmd) in [("Wi-Fi", "\u{E701}", st.wifi, S::ToggleWifi), ("Bluetooth", "\u{E702}", st.bluetooth, S::ToggleBluetooth)] {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 68.0), Sense::click());
-            let active = on == Some(true);
-            let fill = if active { p.primary } else { p.container_high };
-            let ink = if active { p.on_primary } else { p.on_surface };
-            ui.painter().rect_filled(rect, CornerRadius::same(if active { 34 } else { 22 }), fill);
-            let c = rect.left_center() + Vec2::new(30.0, 0.0);
-            ui.painter().circle_filled(c, 18.0, if active { p.on_primary.gamma_multiply(0.18) } else { p.primary_container });
-            ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(18.0), if active { p.on_primary } else { p.on_primary_container });
-            ui.painter().text(rect.left_center() + Vec2::new(58.0, -9.0), Align2::LEFT_CENTER, name, FontId::proportional(14.0), ink);
-            let sub = match on { Some(true) => "On", Some(false) => "Off", None => "Unavailable" };
-            ui.painter().text(rect.left_center() + Vec2::new(58.0, 10.0), Align2::LEFT_CENTER, sub, FontId::proportional(11.5), ink.gamma_multiply(0.75));
-            if resp.clicked() && on.is_some() {
-                sys.send(cmd);
-            }
-        }
-    });
-    ui.add_space(gap);
-    // Volume: a fat pill slider, the speaker icon mutes.
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(full, 56.0), Sense::click_and_drag());
-    ui.painter().rect_filled(rect, CornerRadius::same(28), p.container_high);
-    let level = if st.muted { 0.0 } else { st.volume };
-    let track = Rect::from_min_max(rect.min, Pos2::new(rect.left() + 56.0 + (rect.width() - 56.0) * level, rect.bottom()));
-    ui.painter().rect_filled(track, CornerRadius::same(28), p.primary);
-    let icon = if st.muted || level == 0.0 { "\u{E74F}" } else if level < 0.34 { "\u{E992}" } else if level < 0.67 { "\u{E994}" } else { "\u{E995}" };
-    ui.painter().text(rect.left_center() + Vec2::new(28.0, 0.0), Align2::CENTER_CENTER, icon, icon_font(20.0), p.on_primary);
-    ui.painter().text(rect.right_center() - Vec2::new(18.0, 0.0), Align2::RIGHT_CENTER, if st.muted { "Muted".to_owned() } else { format!("{}%", (st.volume * 100.0).round() as i32) }, FontId::proportional(12.0), if level > 0.9 { p.on_primary } else { p.on_variant });
-    if let Some(pos) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-        if pos.x < rect.left() + 56.0 && resp.clicked() {
-            sys.send(S::ToggleMute);
-        } else {
-            sys.send(S::Volume(((pos.x - rect.left() - 28.0) / (rect.width() - 56.0)).clamp(0.0, 1.0)));
-        }
-    }
-    ui.add_space(gap);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-        let w = (full - gap * 2.0) / 3.0;
-        let battery = st.battery.map_or("Battery".to_owned(), |b| format!("{b}%"));
-        for (name, glyph, target) in [("Display", "\u{E706}", "ms-settings:display"), ("Focus", "\u{E708}", "ms-settings:quiethours"), (battery.as_str(), if st.charging { "\u{EBB5}" } else { "\u{EBAA}" }, "ms-settings:batterysaver")] {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
-            ui.painter().rect_filled(rect, CornerRadius::same(22), if resp.hovered() { p.primary_container } else { p.container_high });
-            ui.painter().text(rect.left_center() + Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, glyph, icon_font(17.0), p.on_primary_container);
-            ui.painter().text(rect.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), p.on_surface);
-            if resp.clicked() {
-                shell::open(target);
-            }
-        }
-    });
-}
 
 #[allow(clippy::too_many_arguments)]
 fn expanded_ui(ui: &mut egui::Ui, ctx: &egui::Context, r: Rect, p: &Palette, now: &crate::media::NowPlaying, cover: Option<&TextureHandle>, island: &mut Island, search: &crate::media::Search, send: &mut Vec<Cmd>) {

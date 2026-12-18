@@ -29,6 +29,19 @@ pub struct NowPlaying {
     /// Cover art bytes (JPEG) of a YouTube Music track.
     pub cover: Option<Arc<Vec<u8>>>,
     pub cover_id: u64,
+    /// Playback position and length in seconds (0 when unknown), and when
+    /// the position was read, so the UI can advance it smoothly.
+    pub position: f32,
+    pub duration: f32,
+    pub read_at: Option<std::time::Instant>,
+}
+
+impl NowPlaying {
+    /// Position now, advanced since it was read while playing.
+    pub fn position_now(&self) -> f32 {
+        let extra = if self.playing { self.read_at.map_or(0.0, |t| t.elapsed().as_secs_f32()) } else { 0.0 };
+        (self.position + extra).min(self.duration.max(0.0))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -42,6 +55,8 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
+    /// Seek to this fraction of the track.
+    Seek(f32),
     Search(String),
     Play(Vec<Track>, usize),
 }
@@ -193,6 +208,19 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                     let _ = s.TrySkipPreviousAsync();
                 }
             }
+            Ok(Cmd::Seek(f)) => {
+                if let Some(o) = &own {
+                    if let Ok(ps) = o.player.PlaybackSession() {
+                        let dur = ps.NaturalDuration().map(|t| t.Duration).unwrap_or(0);
+                        let _ = ps.SetPosition(windows::Foundation::TimeSpan { Duration: (dur as f64 * f.clamp(0.0, 1.0) as f64) as i64 });
+                    }
+                } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok())
+                    && let Ok(tl) = s.GetTimelineProperties()
+                {
+                    let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                    let _ = s.TryChangePlaybackPositionAsync((end as f64 * f.clamp(0.0, 1.0) as f64) as i64);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -215,19 +243,39 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                     let _ = writeln!(f, "state={st:?} pos_s={pos:?} dur_s={dur:?} idx={}", o.index);
                 }
             }
+            let ps = o.player.PlaybackSession().ok();
+            let pos = ps.as_ref().and_then(|s| s.Position().ok()).map_or(0.0, |t| t.Duration as f32 / 1e7);
+            let dur = ps.as_ref().and_then(|s| s.NaturalDuration().ok()).map_or(0.0, |t| t.Duration as f32 / 1e7);
             if let Ok(mut n) = now.lock() {
                 n.playing = playing;
                 n.active = true;
+                n.position = pos;
+                n.duration = dur;
+                n.read_at = Some(std::time::Instant::now());
             }
         } else if let Some(session) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
             let props = session.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok());
             let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|s| s == Status::Playing).unwrap_or(false);
+            let title = props.as_ref().and_then(|p| p.Title().ok()).map(|t| t.to_string()).unwrap_or_default();
+            let (pos, dur) = session
+                .GetTimelineProperties()
+                .map(|tl| (tl.Position().map_or(0.0, |t| t.Duration as f32 / 1e7), tl.EndTime().map_or(0.0, |t| t.Duration as f32 / 1e7)))
+                .unwrap_or((0.0, 0.0));
+            // Another app's cover art, read once per track.
+            let new_track = now.lock().map(|n| n.title != title).unwrap_or(false);
+            let cover = if new_track { props.as_ref().and_then(read_thumbnail) } else { None };
             if let Ok(mut n) = now.lock() {
-                n.title = props.as_ref().and_then(|p| p.Title().ok()).map(|t| t.to_string()).unwrap_or_default();
+                if new_track {
+                    n.cover = cover.map(Arc::new);
+                    n.cover_id += 1;
+                }
+                n.title = title;
                 n.artist = props.as_ref().and_then(|p| p.Artist().ok()).map(|t| t.to_string()).unwrap_or_default();
                 n.playing = playing;
                 n.active = !n.title.is_empty();
-                n.cover = None;
+                n.position = pos;
+                n.duration = dur;
+                n.read_at = Some(std::time::Instant::now());
             }
         } else if let Ok(mut n) = now.lock() {
             n.active = false;
@@ -235,4 +283,20 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
         }
         wake();
     }
+}
+
+/// The cover image another app published with its media session.
+fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::{DataReader, InputStreamOptions};
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()? as u32;
+    if size == 0 || size > 8 << 20 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let _ = reader.SetInputStreamOptions(InputStreamOptions::ReadAhead);
+    reader.LoadAsync(size).ok()?.join().ok()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
 }

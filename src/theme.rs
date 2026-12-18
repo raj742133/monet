@@ -18,6 +18,17 @@ pub struct Palette {
     pub on_primary_container: Color32,
     pub tertiary: Color32,
     pub outline: Color32,
+    pub container_low: Color32,
+    pub container_highest: Color32,
+    pub secondary: Color32,
+    pub secondary_container: Color32,
+    pub on_secondary_container: Color32,
+    pub tertiary_container: Color32,
+    pub on_tertiary_container: Color32,
+    pub error: Color32,
+    pub error_container: Color32,
+    pub on_error_container: Color32,
+    pub outline_variant: Color32,
 }
 
 fn c(a: Argb) -> Color32 {
@@ -37,6 +48,17 @@ fn role(s: &Scheme) -> Palette {
         on_primary_container: c(s.on_primary_container),
         tertiary: c(s.tertiary),
         outline: c(s.outline),
+        container_low: c(s.surface_container_low),
+        container_highest: c(s.surface_container_highest),
+        secondary: c(s.secondary),
+        secondary_container: c(s.secondary_container),
+        on_secondary_container: c(s.on_secondary_container),
+        tertiary_container: c(s.tertiary_container),
+        on_tertiary_container: c(s.on_tertiary_container),
+        error: c(s.error),
+        error_container: c(s.error_container),
+        on_error_container: c(s.on_error_container),
+        outline_variant: c(s.outline_variant),
     }
 }
 
@@ -56,6 +78,14 @@ pub fn wallpaper_seed() -> Option<Argb> {
     let img = image::ImageReader::open(wallpaper_path()?).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let mut img = Image::new(img.into_rgba8());
     img.resize(128, 128, FilterType::Triangle);
+    Some(ImageReader::extract_color(&img))
+}
+
+/// Seed colour of an encoded image (album art tints the media card).
+pub fn image_seed(bytes: &[u8]) -> Option<Argb> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut img = Image::new(img.into_rgba8());
+    img.resize(64, 64, FilterType::Triangle);
     Some(ImageReader::extract_color(&img))
 }
 
@@ -107,28 +137,43 @@ impl Palette {
     }
 }
 
-/// Registers Windows' own icon font (Segoe Fluent Icons, or MDL2 on Windows 10)
-/// as the "icons" family, and Segoe UI Symbol as a fallback for ordinary text.
+/// Fonts: Segoe UI Variable (Windows 11's variable UI face) for text, its
+/// Semibold cut as the "medium" family and Bold as "bold" for emphasis, and
+/// Windows' icon font (Segoe Fluent Icons, or MDL2 on Windows 10) as "icons".
 pub fn install_fonts(ctx: &egui::Context) {
+    use std::sync::Arc;
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let read = |f: &str| std::fs::read(format!(r"{windir}\Fonts\{f}")).ok();
     let mut fonts = egui::FontDefinitions::default();
-    let mut icons = false;
-    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
-        if let Ok(bytes) = std::fs::read(format!(r"{windir}\Fonts\{file}")) {
-            fonts.font_data.insert("icons".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            fonts.families.insert(egui::FontFamily::Name("icons".into()), vec!["icons".into()]);
-            icons = true;
-            break;
+    let mut add = |fonts: &mut egui::FontDefinitions, name: &str, files: &[&str]| -> bool {
+        for f in files {
+            if let Some(bytes) = read(f) {
+                fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+                return true;
+            }
         }
-    }
-    if !icons {
-        fonts.families.insert(egui::FontFamily::Name("icons".into()), vec![]);
-    }
-    if let Ok(bytes) = std::fs::read(format!(r"{windir}\Fonts\seguisym.ttf")) {
-        fonts.font_data.insert("symbols".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            f.push("symbols".into());
+        false
+    };
+    let text = add(&mut fonts, "text", &["SegUIVar.ttf", "segoeui.ttf"]);
+    let medium = add(&mut fonts, "medium", &["seguisb.ttf", "segoeui.ttf"]);
+    let bold = add(&mut fonts, "bold", &["segoeuib.ttf", "seguisb.ttf"]);
+    let icons = add(&mut fonts, "icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let symbols = add(&mut fonts, "symbols", &["seguisym.ttf"]);
+    let base: Vec<String> = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut chain = |first: Option<&str>| -> Vec<String> {
+        let mut v: Vec<String> = first.into_iter().map(str::to_owned).collect();
+        v.extend(base.iter().cloned());
+        if symbols {
+            v.push("symbols".into());
         }
-    }
+        v
+    };
+    let text_chain = chain(text.then_some("text"));
+    let medium_chain = chain(medium.then_some("medium"));
+    let bold_chain = chain(bold.then_some("bold"));
+    fonts.families.insert(egui::FontFamily::Proportional, text_chain);
+    fonts.families.insert(egui::FontFamily::Name("medium".into()), medium_chain);
+    fonts.families.insert(egui::FontFamily::Name("bold".into()), bold_chain);
+    fonts.families.insert(egui::FontFamily::Name("icons".into()), if icons { vec!["icons".into()] } else { vec![] });
     ctx.set_fonts(fonts);
 }
