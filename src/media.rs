@@ -9,7 +9,6 @@ use std::{
 };
 
 use windows::{
-    Foundation::Uri,
     Media::{
         Control::{GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status},
         Core::MediaSource,
@@ -75,11 +74,27 @@ struct Own {
 
 fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
     let Some(track) = own.queue.get(own.index).cloned() else { return false };
-    let Some(url) = ytm::stream_url(&track.id) else { return false };
-    let Some(source) = Uri::CreateUri(&HSTRING::from(url)).ok().and_then(|u| MediaSource::CreateFromUri(&u).ok()) else {
+    let Some(file) = ytm::download(&track.id) else {
+        if let Ok(mut n) = now.lock() {
+            n.title = track.title;
+            n.artist = "Couldn't load this track's audio".into();
+            n.playing = false;
+            n.active = true;
+        }
         return false;
     };
-    let _ = own.player.SetSource(&source);
+    let Some(source) = windows::Storage::StorageFile::GetFileFromPathAsync(&HSTRING::from(file.to_string_lossy().as_ref()))
+        .ok()
+        .and_then(|o| o.join().ok())
+        .and_then(|f| MediaSource::CreateFromStorageFile(&f).ok())
+    else {
+        return false;
+    };
+    let _ = own.player.SetAutoPlay(true);
+    let r = own.player.SetSource(&source);
+    if std::env::var_os("MONET_DEBUG").is_some() {
+        let _ = std::fs::write(std::env::temp_dir().join("monet-open.log"), format!("setsource={r:?} file={}", file.display()));
+    }
     let _ = own.player.Play();
     let cover = ytm::thumbnail(&track.id).map(Arc::new);
     if let Ok(mut n) = now.lock() {
@@ -139,6 +154,12 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                         w();
                         Ok(())
                     }));
+                    let _ = player.MediaFailed(&windows::Foundation::TypedEventHandler::new(move |_, args: windows::core::Ref<'_, windows::Media::Playback::MediaPlayerFailedEventArgs>| {
+                        if let Some(a) = args.as_ref() {
+                            let _ = std::fs::write(std::env::temp_dir().join("monet-fail.log"), format!("{:?} {}", a.Error().ok(), a.ErrorMessage().map(|s| s.to_string()).unwrap_or_default()));
+                        }
+                        Ok(())
+                    }));
                     let mut o = Own { player, queue, index };
                     if open(&mut o, &now) {
                         own = Some(o);
@@ -185,6 +206,11 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
         // Publish state.
         if let Some(o) = &own {
             let playing = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0 == 3).unwrap_or(false);
+            if std::env::var_os("MONET_DEBUG").is_some() {
+                let st = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0);
+                let pos = o.player.PlaybackSession().and_then(|s| s.Position()).map(|t| t.Duration / 10_000_000);
+                let _ = std::fs::write(std::env::temp_dir().join("monet-media.log"), format!("state={st:?} pos_s={pos:?}"));
+            }
             if let Ok(mut n) = now.lock() {
                 n.playing = playing;
                 n.active = true;

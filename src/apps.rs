@@ -187,8 +187,64 @@ pub fn icon(exe: &Path) -> Option<ColorImage> {
         if r == 0 || info.hIcon.is_invalid() {
             return None;
         }
+        let image = hicon_image(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        image
+    }
+}
+
+/// A shortcut's icon without the arrow overlay the shell adds to `.lnk` files:
+/// the icon the shortcut names, else its target's.
+pub fn lnk_icon(lnk: &Path) -> Option<ColorImage> {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
+        UI::Shell::{IShellLinkW, ShellLink},
+    };
+    let file: Vec<u16> = lnk.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: COM objects are used on this thread only; buffers have the sizes passed.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        persist.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+        let mut loc = [0u16; 520];
+        let mut index = 0i32;
+        let _ = link.GetIconLocation(&mut loc, &mut index);
+        let mut target = [0u16; 520];
+        let _ = link.GetPath(&mut target, std::ptr::null_mut(), 0);
+        let text = |b: &[u16]| {
+            let n = b.iter().position(|&c| c == 0).unwrap_or(0);
+            String::from_utf16_lossy(&b[..n])
+        };
+        let expand = |s: String| -> String {
+            let mut out = s.clone();
+            for (k, v) in std::env::vars() {
+                out = out.replace(&format!("%{k}%"), &v).replace(&format!("%{}%", k.to_uppercase()), &v);
+            }
+            out
+        };
+        let loc_path = expand(text(&loc));
+        let target_path = text(&target);
+        let source = if !loc_path.is_empty() { loc_path } else { target_path };
+        if source.is_empty() {
+            return None;
+        }
+        let src: Vec<u16> = source.encode_utf16().chain(Some(0)).collect();
+        let mut large = [HICON::default()];
+        let n = windows::Win32::UI::Shell::ExtractIconExW(PCWSTR(src.as_ptr()), index, Some(large.as_mut_ptr()), None, 1);
+        if n == 0 || large[0].is_invalid() {
+            return icon(Path::new(&source));
+        }
+        let image = hicon_image(large[0]);
+        let _ = DestroyIcon(large[0]);
+        image
+    }
+}
+
+fn hicon_image(hicon: HICON) -> Option<ColorImage> {
+    // SAFETY: structures are local; bitmaps are released below.
+    unsafe {
         let mut icon_info = ICONINFO::default();
-        let image = if GetIconInfo(info.hIcon, &mut icon_info).is_ok() {
+        if GetIconInfo(hicon, &mut icon_info).is_ok() {
             let mut bm = BITMAP::default();
             GetObjectW(icon_info.hbmColor.into(), size_of::<BITMAP>() as i32, Some((&mut bm as *mut BITMAP).cast()));
             let (w, h) = (bm.bmWidth, bm.bmHeight);
@@ -221,8 +277,6 @@ pub fn icon(exe: &Path) -> Option<ColorImage> {
             })
         } else {
             None
-        };
-        let _ = DestroyIcon(info.hIcon);
-        image
+        }
     }
 }

@@ -4,7 +4,7 @@
 
 use std::{sync::OnceLock, time::Duration};
 
-use rustypipe::{client::RustyPipe, model::AudioFormat, param::StreamFilter};
+use rustypipe::{client::{ClientType, RustyPipe}, model::AudioFormat, param::StreamFilter};
 use tokio::runtime::{Builder, Runtime};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -43,17 +43,111 @@ pub fn search(query: &str) -> Vec<Track> {
     }
 }
 
-pub fn stream_url(id: &str) -> Option<String> {
+/// The audio stream's URL and the user agent of the client that obtained it
+/// (googlevideo answers 403 to any other).
+pub fn stream(id: &str) -> Option<(String, String)> {
     let filter = StreamFilter::new().audio_formats(&[AudioFormat::M4a]);
     let player = runtime()?
-        .block_on(async { tokio::time::timeout(TIMEOUT, client().query().player(id)).await })
+        .block_on(async {
+            // The iOS client's URLs need no deobfuscation or PO token; the
+            // others fail on YouTube's current player script.
+            tokio::time::timeout(TIMEOUT, client().query().player_from_clients(id, &[ClientType::Ios, ClientType::Desktop])).await
+        })
         .ok()?
         .ok()?;
-    player.select_audio_stream(&filter).map(|a| a.url.clone())
+    let url = player.select_audio_stream(&filter)?.url.clone();
+    let ua = client().query().user_agent(player.client_type).into_owned();
+    Some((url, ua))
 }
 
 pub fn thumbnail(id: &str) -> Option<Vec<u8>> {
     let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(6)).build().ok()?;
     let r = http.get(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")).send().ok()?.error_for_status().ok()?;
     r.bytes().ok().map(|b| b.to_vec())
+}
+
+/// Downloads the track's audio to the cache folder (media foundation rejects
+/// the raw stream URLs) and returns the file. Cached tracks are reused.
+pub fn download(id: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("monet-cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{id}.m4a"));
+    if path.metadata().is_ok_and(|m| m.len() > 10_000) {
+        return Some(path);
+    }
+    let (url, ua) = stream(id)?;
+    let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(120)).user_agent(ua).build().ok()?;
+    // googlevideo serves these clients in ranged chunks only.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut total: Option<usize> = None;
+    const CHUNK: usize = 10 << 20;
+    loop {
+        let start = bytes.len();
+        let r = http.get(&url).header("Range", format!("bytes={start}-{}", start + CHUNK - 1)).send().ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        if total.is_none() {
+            total = r.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok()).or_else(|| url.split("clen=").nth(1).and_then(|v| v.split('&').next()).and_then(|v| v.parse().ok()));
+        }
+        let part = r.bytes().ok()?;
+        if part.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&part);
+        if total.is_some_and(|t| bytes.len() >= t) || part.len() < CHUNK && total.is_none() {
+            break;
+        }
+    }
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, &bytes).ok()?;
+    std::fs::rename(&tmp, &path).ok()?;
+    Some(path)
+}
+
+#[cfg(test)]
+mod live {
+    #[test]
+    #[ignore = "network"]
+    fn download_works() {
+        let (url, ua) = super::stream("4D7u5KF7SP8").expect("url");
+        let http = reqwest::blocking::Client::builder().user_agent(ua.clone()).build().unwrap();
+        let r = http.get(&url).header("Range", "bytes=0-").send().expect("send");
+        eprintln!("status {} len {:?} ctype {:?}", r.status(), r.content_length(), r.headers().get("content-type"));
+        eprintln!("ua={ua}");
+        let clen: usize = url.split("clen=").nth(1).and_then(|v| v.split('&').next()).and_then(|v| v.parse().ok()).unwrap_or(0);
+        eprintln!("clen={clen}");
+        for (a, b) in [(0usize, 1048575usize), (1048576, 2097151), (0, 2097151), (0, clen.max(1) - 1), (1000, 5000), (2000000, clen.max(1) - 1)] {
+            let r = http.get(&url).header("Range", format!("bytes={a}-{b}")).send().unwrap();
+            eprintln!("RANGE {a}-{b}: {}", r.status());
+        }
+        let r2 = http.get(&url).header("Range", "bytes=0-1048575").send().unwrap();
+        eprintln!("chunk status {}", r2.status());
+        let p = super::download("4D7u5KF7SP8");
+        eprintln!("download -> {p:?}");
+    }
+}
+
+#[cfg(test)]
+mod clients {
+    use rustypipe::client::ClientType;
+    #[test]
+    #[ignore = "network"]
+    fn which_clients_give_playable_urls() {
+        for ct in [ClientType::Tv, ClientType::Mobile, ClientType::Android, ClientType::Ios, ClientType::Desktop, ClientType::DesktopMusic] {
+            let rt = super::runtime().unwrap();
+            let res = rt.block_on(async { super::client().query().player_from_client("4D7u5KF7SP8", ct).await });
+            match res {
+                Ok(p) => {
+                    let f = rustypipe::param::StreamFilter::new().audio_formats(&[rustypipe::model::AudioFormat::M4a]);
+                    let Some(a) = p.select_audio_stream(&f) else { eprintln!("{ct:?}: no m4a"); continue };
+                    let ua = super::client().query().user_agent(ct).into_owned();
+                    let http = reqwest::blocking::Client::builder().user_agent(ua).build().unwrap();
+                    let r = http.get(&a.url).header("Range", "bytes=0-1023").send();
+                    eprintln!("{ct:?}: {:?}", r.map(|r| r.status().as_u16()));
+                }
+                Err(e) => eprintln!("{ct:?}: player error {e}"),
+            }
+        }
+    }
 }

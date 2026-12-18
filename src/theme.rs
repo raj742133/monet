@@ -99,3 +99,36 @@ pub fn is_dark_mode() -> bool {
         r.is_ok() && data == 0
     }
 }
+
+impl Palette {
+    /// A quiet fill for placeholders.
+    pub fn secondary_fill(&self) -> Color32 {
+        self.container_high
+    }
+}
+
+/// Registers Windows' own icon font (Segoe Fluent Icons, or MDL2 on Windows 10)
+/// as the "icons" family, and Segoe UI Symbol as a fallback for ordinary text.
+pub fn install_fonts(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut fonts = egui::FontDefinitions::default();
+    let mut icons = false;
+    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        if let Ok(bytes) = std::fs::read(format!(r"{windir}\Fonts\{file}")) {
+            fonts.font_data.insert("icons".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.families.insert(egui::FontFamily::Name("icons".into()), vec!["icons".into()]);
+            icons = true;
+            break;
+        }
+    }
+    if !icons {
+        fonts.families.insert(egui::FontFamily::Name("icons".into()), vec![]);
+    }
+    if let Ok(bytes) = std::fs::read(format!(r"{windir}\Fonts\seguisym.ttf")) {
+        fonts.font_data.insert("symbols".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            f.push("symbols".into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}

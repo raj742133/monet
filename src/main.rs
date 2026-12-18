@@ -1,9 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod hook;
+mod launcher;
 mod media;
 mod notifications;
 mod shell;
+mod system;
 mod theme;
 mod ui;
 mod ytm;
