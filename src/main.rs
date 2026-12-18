@@ -2,6 +2,7 @@
 
 mod apps;
 mod hook;
+mod icons;
 mod launcher;
 mod media;
 mod notifications;
@@ -14,10 +15,22 @@ mod ytm;
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    let hide_taskbar = std::env::args().any(|a| a == "--hide-taskbar");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--hook") {
+        hook::run_helper(args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0));
+    }
     if std::env::args().any(|a| a == "--show-taskbar") {
-        shell::set_taskbar_autohide(false);
+        shell::restore_taskbar();
         return Ok(());
+    }
+    let hide_taskbar = !std::env::args().any(|a| a == "--keep-taskbar") && !apps::load_config().keep_taskbar;
+    if hide_taskbar {
+        // Whatever happens, give the taskbar back.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            shell::restore_taskbar();
+            previous(info);
+        }));
     }
     let (sw, sh) = shell::screen_size();
     let opts = eframe::NativeOptions {
@@ -33,11 +46,11 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     if hide_taskbar {
-        shell::set_taskbar_autohide(true);
+        shell::hide_taskbar();
     }
     let result = eframe::run_native("Monet", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, hide_taskbar)))));
     if hide_taskbar {
-        shell::set_taskbar_autohide(false);
+        shell::restore_taskbar();
     }
     result
 }

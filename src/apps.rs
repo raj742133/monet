@@ -38,6 +38,16 @@ pub struct Entry {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Config {
     pub pins: Vec<PathBuf>,
+    /// "smart" (hide when a window covers the dock), "always" or "never".
+    #[serde(default = "default_autohide")]
+    pub autohide: String,
+    /// Leave the Windows taskbar visible.
+    #[serde(default)]
+    pub keep_taskbar: bool,
+}
+
+fn default_autohide() -> String {
+    "smart".into()
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -48,7 +58,7 @@ pub fn load_config() -> Config {
     let saved = config_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Config>(&s).ok());
-    saved.unwrap_or_else(|| Config { pins: default_pins() })
+    saved.unwrap_or_else(|| Config { pins: default_pins(), autohide: default_autohide(), keep_taskbar: false })
 }
 
 pub fn save_config(config: &Config) {
@@ -157,6 +167,17 @@ pub fn entries(pins: &[PathBuf]) -> Vec<Entry> {
 
 /// Brings the app's window forward, minimizes it if it is already in front,
 /// or launches the app when nothing of it is open.
+pub fn focus_window(hwnd: isize) {
+    // SAFETY: plain Win32 calls on a handle that may have gone stale.
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(h);
+    }
+}
+
 pub fn activate(entry: &Entry) {
     // SAFETY: plain Win32 calls on handles that may have gone stale; failures are ignored.
     unsafe {
@@ -278,5 +299,25 @@ fn hicon_image(hicon: HICON) -> Option<ColorImage> {
         } else {
             None
         }
+    }
+}
+
+/// The program a shortcut (.lnk) points at.
+pub fn lnk_target(lnk: &Path) -> Option<PathBuf> {
+    use windows::Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
+        UI::Shell::{IShellLinkW, ShellLink},
+    };
+    let file: Vec<u16> = lnk.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: COM objects are used on this thread only; the buffer has the size passed.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = windows::core::Interface::cast(&link).ok()?;
+        persist.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+        let mut target = [0u16; 520];
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let n = target.iter().position(|&c| c == 0).unwrap_or(0);
+        let path = PathBuf::from(String::from_utf16_lossy(&target[..n]));
+        path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then_some(path)
     }
 }

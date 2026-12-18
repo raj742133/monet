@@ -60,3 +60,174 @@ pub fn raise_all() {
         let _ = EnumWindows(Some(each), LPARAM(0));
     }
 }
+
+fn taskbar_windows() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let mut out = Vec::new();
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut prev = None;
+        // SAFETY: plain window lookups.
+        while let Ok(h) = unsafe { FindWindowExW(None, prev, class, None) } {
+            if h.is_invalid() {
+                break;
+            }
+            out.push(h);
+            prev = Some(h);
+        }
+    }
+    out
+}
+
+fn taskbar_state_file() -> Option<std::path::PathBuf> {
+    Some(std::path::Path::new(&std::env::var_os("APPDATA")?).join("Monet").join("taskbar-autohide-was"))
+}
+
+fn taskbar_autohide() -> bool {
+    // SAFETY: `data` is a local, correctly sized APPBARDATA.
+    unsafe {
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+        SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE != 0
+    }
+}
+
+/// Hides the Windows taskbar (Monet's dock replaces it). Auto-hide is turned
+/// on so maximised windows use the full screen; the user's own setting is
+/// remembered in a file, so even after a crash the next exit restores it.
+pub fn hide_taskbar() {
+    if let Some(f) = taskbar_state_file()
+        && !f.exists()
+    {
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+        let _ = std::fs::write(&f, if taskbar_autohide() { "1" } else { "0" });
+    }
+    set_taskbar_autohide(true);
+    keep_taskbar_hidden();
+}
+
+/// Hides the taskbar windows again (Explorer re-shows them now and then).
+pub fn keep_taskbar_hidden() {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
+    for h in taskbar_windows() {
+        // SAFETY: handles just looked up.
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Shows the taskbar and puts back the user's auto-hide setting.
+pub fn restore_taskbar() {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNA, ShowWindow};
+    let was = taskbar_state_file().and_then(|f| {
+        let v = std::fs::read_to_string(&f).ok();
+        let _ = std::fs::remove_file(&f);
+        v
+    });
+    set_taskbar_autohide(was.as_deref() == Some("1"));
+    for h in taskbar_windows() {
+        // SAFETY: handles just looked up.
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNA);
+        }
+    }
+}
+
+/// Cursor position in physical pixels.
+pub fn cursor() -> (f32, f32) {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut pt = POINT::default();
+    // SAFETY: writes into a local.
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    (pt.x as f32, pt.y as f32)
+}
+
+/// Whether the foreground window (not Monet's, not the desktop) covers the
+/// given physical-pixel rectangle, or fills the screen.
+pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> bool {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic},
+    };
+    // SAFETY: plain queries on the foreground handle.
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() || IsIconic(h).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(h, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        (r.left as f32) < right && (r.right as f32) > left && (r.top as f32) < bottom && (r.bottom as f32) > top
+    }
+}
+
+/// Locks the PC.
+pub fn lock() {
+    // SAFETY: no arguments.
+    let _ = unsafe { windows::Win32::System::Shutdown::LockWorkStation() };
+}
+
+/// Makes this process's window titled `title` never take focus when clicked
+/// (the dock), so the app in front stays in front. True once done.
+pub fn make_noactivate(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW, WS_EX_NOACTIVATE};
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain window lookups and style changes on our own window.
+    unsafe {
+        let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return false };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+        true
+    }
+}
+
+/// Brings this process's window titled `title` to the foreground, even when
+/// another app holds it (Windows refuses plain SetForegroundWindow then): the
+/// foreground thread's input is attached to ours for the switch.
+pub fn force_foreground(title: &str) -> bool {
+    use windows::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::{
+            Input::KeyboardAndMouse::SetFocus,
+            WindowsAndMessaging::{BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow},
+        },
+    };
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain Win32 calls; the thread input is detached again before returning.
+    unsafe {
+        let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return false };
+        let fg = GetForegroundWindow();
+        if fg == h {
+            return true;
+        }
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let ok = SetForegroundWindow(h).as_bool();
+        let _ = SetFocus(Some(h));
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        ok
+    }
+}
