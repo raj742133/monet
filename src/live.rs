@@ -116,6 +116,11 @@ impl Live {
         Self { stats, weather, peak }
     }
 
+    /// Whether the first sample has been taken.
+    pub fn ready(&self) -> bool {
+        self.stats.lock().is_ok_and(|s| s.ram_total_gb > 0.0)
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats.lock().map(|s| *s).unwrap_or_default()
     }
@@ -182,10 +187,27 @@ fn uptime_hours() -> f32 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() as f32 / 3_600_000.0 }
 }
 
+/// Caps Lock's toggle state. Key state is per input queue, so a background
+/// thread joins the foreground window's queue for the read.
 fn caps_lock() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
-    // SAFETY: reads the toggle state.
-    unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 == 1 }
+    use windows::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::{
+            Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL},
+            WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+        },
+    };
+    // SAFETY: attaches to the foreground thread only for the read, then detaches.
+    unsafe {
+        let fg = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let me = GetCurrentThreadId();
+        let attached = fg != 0 && fg != me && AttachThreadInput(me, fg, true).as_bool();
+        let on = GetKeyState(VK_CAPITAL.0 as i32) & 1 == 1;
+        if attached {
+            let _ = AttachThreadInput(me, fg, false);
+        }
+        on
+    }
 }
 
 /// Whether any app is using the capability right now: Windows records each

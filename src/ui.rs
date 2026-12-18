@@ -676,8 +676,12 @@ impl App {
             self.island.alert = Some((Alert::TimerDone, Instant::now()));
             shell::chime();
         }
-        if stats.caps != self.island.last_caps {
-            if self.island.caps_seen {
+        if !self.island.caps_seen && self.live.ready() {
+            self.island.last_caps = stats.caps;
+            self.island.caps_seen = true;
+        }
+        if self.island.caps_seen && stats.caps != self.island.last_caps {
+            {
                 self.island.alert = Some((if stats.caps { Alert::CapsOn } else { Alert::CapsOff }, Instant::now()));
             }
             self.island.last_caps = stats.caps;
@@ -834,8 +838,8 @@ impl App {
                 } else if let Some(a) = alert {
                     let (glyph, label, col) = match a {
                         Alert::TimerDone => ("\u{E916}", "Focus session done", p.primary),
-                        Alert::CapsOn => ("\u{E84A}", "Caps Lock on", Color32::WHITE),
-                        Alert::CapsOff => ("\u{E84A}", "Caps Lock off", Color32::from_gray(150)),
+                        Alert::CapsOn => ("\u{E765}", "Caps Lock on", Color32::WHITE),
+                        Alert::CapsOff => ("\u{E765}", "Caps Lock off", Color32::from_gray(150)),
                     };
                     let c = Pos2::new(r.left() + 26.0, r.center().y);
                     ui.painter().circle_filled(c, 14.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });

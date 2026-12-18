@@ -26,7 +26,8 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<AppItem>) {
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let lower = name.to_lowercase();
             const JUNK: [&str; 12] = ["uninstall", "readme", "license", "documentation", "help", "website", "release notes", "manual", "faq", "what's new", "changelog", "support"];
-            if JUNK.iter().any(|j| lower.contains(j)) {
+            const SYSTEM: [&str; 4] = ["administrative tools", "application verifier", "windows tools", "component services"];
+            if JUNK.iter().any(|j| lower.contains(j)) || SYSTEM.iter().any(|j| lower.starts_with(j)) {
                 continue;
             }
             out.push(AppItem { name, lower, path });

@@ -280,7 +280,7 @@ pub fn clean_window(title: &str) {
         },
         UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId},
     };
-    static DONE: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
+    static DONE: Mutex<Option<HashMap<String, (isize, std::time::Instant)>>> = Mutex::new(None);
     let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     // SAFETY: lookups and DWM attributes on our own window.
     unsafe {
@@ -292,10 +292,15 @@ pub fn clean_window(title: &str) {
         }
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let map = done.get_or_insert_with(HashMap::new);
-        if map.get(title) == Some(&(h.0 as isize)) {
+        // Windows can restore the frame after style changes: re-assert it
+        // every couple of seconds (and at once for a new window).
+        if map.get(title).is_some_and(|(hw, at)| *hw == h.0 as isize && at.elapsed() < std::time::Duration::from_secs(2)) {
             return;
         }
-        map.insert(title.to_owned(), h.0 as isize);
+        map.insert(title.to_owned(), (h.0 as isize, std::time::Instant::now()));
+        // No non-client rendering at all: no frame, border or system shadow.
+        let disabled: u32 = 1; // DWMNCRP_DISABLED
+        let _ = DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY, (&disabled as *const u32).cast(), 4);
         let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
         let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4);
         let corner = DWMWCP_DONOTROUND;
