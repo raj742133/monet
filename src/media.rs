@@ -1,0 +1,208 @@
+//! Now playing for the island. Our own YouTube Music player takes priority;
+//! otherwise the system's current media session (Spotify, a browser, ...).
+//! One worker thread owns all WinRT objects.
+
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+
+use windows::{
+    Foundation::Uri,
+    Media::{
+        Control::{GlobalSystemMediaTransportControlsSessionManager as Manager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status},
+        Core::MediaSource,
+        Playback::MediaPlayer,
+    },
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+    core::HSTRING,
+};
+
+use crate::ytm::{self, Track};
+
+#[derive(Clone, Default)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub active: bool,
+    /// Cover art bytes (JPEG) of a YouTube Music track.
+    pub cover: Option<Arc<Vec<u8>>>,
+    pub cover_id: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct Search {
+    pub query: String,
+    pub busy: bool,
+    pub results: Vec<Track>,
+}
+
+pub enum Cmd {
+    PlayPause,
+    Next,
+    Prev,
+    Search(String),
+    Play(Vec<Track>, usize),
+}
+
+pub struct Media {
+    pub now: Arc<Mutex<NowPlaying>>,
+    pub search: Arc<Mutex<Search>>,
+    tx: mpsc::Sender<Cmd>,
+}
+
+impl Media {
+    pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let now = Arc::new(Mutex::new(NowPlaying::default()));
+        let search = Arc::new(Mutex::new(Search::default()));
+        let (tx, rx) = mpsc::channel();
+        let (n, s) = (now.clone(), search.clone());
+        let _ = thread::Builder::new().name("monet-media".into()).spawn(move || worker(rx, n, s, wake));
+        Self { now, search, tx }
+    }
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+struct Own {
+    player: MediaPlayer,
+    queue: Vec<Track>,
+    index: usize,
+}
+
+fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
+    let Some(track) = own.queue.get(own.index).cloned() else { return false };
+    let Some(url) = ytm::stream_url(&track.id) else { return false };
+    let Some(source) = Uri::CreateUri(&HSTRING::from(url)).ok().and_then(|u| MediaSource::CreateFromUri(&u).ok()) else {
+        return false;
+    };
+    let _ = own.player.SetSource(&source);
+    let _ = own.player.Play();
+    let cover = ytm::thumbnail(&track.id).map(Arc::new);
+    if let Ok(mut n) = now.lock() {
+        n.title = track.title;
+        n.artist = track.artist;
+        n.cover = cover;
+        n.cover_id += 1;
+        n.playing = true;
+        n.active = true;
+    }
+    true
+}
+
+fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mutex<Search>>, wake: impl Fn() + Send + Sync + 'static) {
+    // SAFETY: first COM initialisation on this thread.
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let manager = Manager::RequestAsync().ok().and_then(|o| o.join().ok());
+    let mut own: Option<Own> = None;
+    let wake = Arc::new(wake);
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    loop {
+        match rx.recv_timeout(Duration::from_millis(600)) {
+            Ok(Cmd::Search(q)) => {
+                if let Ok(mut s) = search.lock() {
+                    s.query = q.clone();
+                    s.busy = true;
+                }
+                wake();
+                // Typing supersedes this search: only the newest query runs to the end.
+                thread::sleep(Duration::from_millis(300));
+                let mut latest = q;
+                while let Ok(c) = rx.try_recv() {
+                    if let Cmd::Search(q2) = c {
+                        latest = q2;
+                    }
+                }
+                let found = ytm::search(&latest);
+                if let Ok(mut s) = search.lock() {
+                    s.query = latest;
+                    s.results = found;
+                    s.busy = false;
+                }
+                wake();
+            }
+            Ok(Cmd::Play(queue, index)) => {
+                let player = own.take().map(|o| o.player).or_else(|| MediaPlayer::new().ok());
+                if let Some(player) = player {
+                    if let Ok(m) = player.CommandManager() {
+                        let _ = m.SetIsEnabled(false);
+                    }
+                    let flag = ended.clone();
+                    let w = wake.clone();
+                    let _ = player.MediaEnded(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        w();
+                        Ok(())
+                    }));
+                    let mut o = Own { player, queue, index };
+                    if open(&mut o, &now) {
+                        own = Some(o);
+                    }
+                }
+                wake();
+            }
+            Ok(Cmd::PlayPause) => {
+                if let Some(o) = &own {
+                    let playing = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0 == 3).unwrap_or(false);
+                    let _ = if playing { o.player.Pause() } else { o.player.Play() };
+                } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
+                    let _ = s.TryTogglePlayPauseAsync();
+                }
+            }
+            Ok(Cmd::Next) => {
+                if let Some(o) = &mut own {
+                    if o.index + 1 < o.queue.len() {
+                        o.index += 1;
+                        open(o, &now);
+                    }
+                } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
+                    let _ = s.TrySkipNextAsync();
+                }
+            }
+            Ok(Cmd::Prev) => {
+                if let Some(o) = &mut own {
+                    o.index = o.index.saturating_sub(1);
+                    open(o, &now);
+                } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
+                    let _ = s.TrySkipPreviousAsync();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if ended.swap(false, std::sync::atomic::Ordering::AcqRel)
+            && let Some(o) = &mut own
+            && o.index + 1 < o.queue.len()
+        {
+            o.index += 1;
+            open(o, &now);
+        }
+        // Publish state.
+        if let Some(o) = &own {
+            let playing = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0 == 3).unwrap_or(false);
+            if let Ok(mut n) = now.lock() {
+                n.playing = playing;
+                n.active = true;
+            }
+        } else if let Some(session) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
+            let props = session.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok());
+            let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|s| s == Status::Playing).unwrap_or(false);
+            if let Ok(mut n) = now.lock() {
+                n.title = props.as_ref().and_then(|p| p.Title().ok()).map(|t| t.to_string()).unwrap_or_default();
+                n.artist = props.as_ref().and_then(|p| p.Artist().ok()).map(|t| t.to_string()).unwrap_or_default();
+                n.playing = playing;
+                n.active = !n.title.is_empty();
+                n.cover = None;
+            }
+        } else if let Ok(mut n) = now.lock() {
+            n.active = false;
+            n.playing = false;
+        }
+        wake();
+    }
+}

@@ -1,0 +1,228 @@
+//! What the dock shows: pinned apps and running windows, with their icons.
+
+use std::{collections::HashMap, path::{Path, PathBuf}};
+
+use eframe::egui::ColorImage;
+use serde::{Deserialize, Serialize};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HWND, LPARAM, TRUE},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::{BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC},
+        },
+        Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+        System::Threading::{OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        UI::{
+            Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, ShellExecuteW},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR, w},
+};
+
+#[derive(Clone, Debug)]
+pub struct Win {
+    pub hwnd: isize,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub exe: PathBuf,
+    pub name: String,
+    pub pinned: bool,
+    pub windows: Vec<Win>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct Config {
+    pub pins: Vec<PathBuf>,
+}
+
+fn config_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Monet").join("config.json"))
+}
+
+pub fn load_config() -> Config {
+    let saved = config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Config>(&s).ok());
+    saved.unwrap_or_else(|| Config { pins: default_pins() })
+}
+
+pub fn save_config(config: &Config) {
+    if let Some(path) = config_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(config) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+fn default_pins() -> Vec<PathBuf> {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    [
+        format!(r"{windir}\explorer.exe"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into(),
+        format!(r"{windir}\System32\notepad.exe"),
+        format!(r"{windir}\System32\cmd.exe"),
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .filter(|p| p.exists())
+    .collect()
+}
+
+fn own_pid() -> u32 {
+    std::process::id()
+}
+
+fn exe_of(pid: u32) -> Option<PathBuf> {
+    // SAFETY: the handle is closed before returning; the buffer length is passed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+fn display_name(exe: &Path) -> String {
+    exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the `&mut Vec<(isize, String, PathBuf)>` passed by `open_windows`.
+    unsafe {
+        let out = &mut *(lparam.0 as *mut Vec<(isize, String, PathBuf)>);
+        if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+            return TRUE;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+            return TRUE;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return TRUE;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len == 0 {
+            return TRUE;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n as usize]);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == own_pid() {
+            return TRUE;
+        }
+        if let Some(exe) = exe_of(pid) {
+            out.push((hwnd.0 as isize, title, exe));
+        }
+        TRUE
+    }
+}
+
+/// Dock entries: pins first (in order), then other running apps.
+pub fn entries(pins: &[PathBuf]) -> Vec<Entry> {
+    let mut found: Vec<(isize, String, PathBuf)> = Vec::new();
+    // SAFETY: `found` outlives the synchronous enumeration.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM((&mut found as *mut _) as isize));
+    }
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut out: Vec<Entry> = pins
+        .iter()
+        .map(|p| Entry { exe: p.clone(), name: display_name(p), pinned: true, windows: Vec::new() })
+        .collect();
+    let mut index: HashMap<String, usize> = out.iter().enumerate().map(|(i, e)| (key(&e.exe), i)).collect();
+    for (hwnd, title, exe) in found {
+        let i = *index.entry(key(&exe)).or_insert_with(|| {
+            out.push(Entry { name: display_name(&exe), exe: exe.clone(), pinned: false, windows: Vec::new() });
+            out.len() - 1
+        });
+        out[i].windows.push(Win { hwnd, title });
+    }
+    out
+}
+
+/// Brings the app's window forward, minimizes it if it is already in front,
+/// or launches the app when nothing of it is open.
+pub fn activate(entry: &Entry) {
+    // SAFETY: plain Win32 calls on handles that may have gone stale; failures are ignored.
+    unsafe {
+        if let Some(win) = entry.windows.first() {
+            let h = HWND(win.hwnd as *mut _);
+            if GetForegroundWindow() == h {
+                let _ = ShowWindow(h, SW_MINIMIZE);
+            } else {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+            }
+        } else {
+            let file: Vec<u16> = entry.exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+        }
+    }
+}
+
+/// The app's icon as an image, via the shell.
+pub fn icon(exe: &Path) -> Option<ColorImage> {
+    let file: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: structures are local; the icon and bitmaps are released below.
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let r = SHGetFileInfoW(PCWSTR(file.as_ptr()), FILE_ATTRIBUTE_NORMAL, Some(&mut info), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
+        if r == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let mut icon_info = ICONINFO::default();
+        let image = if GetIconInfo(info.hIcon, &mut icon_info).is_ok() {
+            let mut bm = BITMAP::default();
+            GetObjectW(icon_info.hbmColor.into(), size_of::<BITMAP>() as i32, Some((&mut bm as *mut BITMAP).cast()));
+            let (w, h) = (bm.bmWidth, bm.bmHeight);
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            let dc = GetDC(None);
+            let lines = GetDIBits(dc, icon_info.hbmColor, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
+            ReleaseDC(None, dc);
+            let _ = DeleteObject(icon_info.hbmColor.into());
+            let _ = DeleteObject(icon_info.hbmMask.into());
+            (lines != 0 && w > 0 && h > 0).then(|| {
+                // BGRA to RGBA; icons without an alpha channel are opaque.
+                let opaque = px.chunks_exact(4).all(|p| p[3] == 0);
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    if opaque {
+                        p[3] = 255;
+                    }
+                }
+                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px)
+            })
+        } else {
+            None
+        };
+        let _ = DestroyIcon(info.hIcon);
+        image
+    }
+}
