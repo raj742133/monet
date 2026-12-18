@@ -3,6 +3,7 @@
 mod apps;
 mod hook;
 mod icons;
+mod iconstyle;
 mod island;
 mod launcher;
 mod live;

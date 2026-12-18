@@ -16,7 +16,6 @@ use crate::{
     notifications::Notifications,
     shell,
     theme::{self, Palette},
-    ytm::Track,
 };
 
 pub const DOCK_H: f32 = 118.0;
@@ -26,7 +25,28 @@ const SLOT: f32 = 58.0;
 const MAGNIFY: f32 = 0.55;
 const STATUS_W: f32 = 178.0;
 
-type PaletteSlot = Arc<Mutex<Option<(Palette, Palette)>>>;
+type PaletteSlot = Arc<Mutex<Option<material_colors::color::Argb>>>;
+
+/// The user's look: theme colour source, scheme style, light/dark and icon style.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    pub source: String,
+    pub style: String,
+    pub mode: String,
+    pub icons: String,
+}
+
+impl Look {
+    fn load() -> Self {
+        let c = apps::load_config();
+        Self { source: c.theme_source, style: c.theme_style, mode: c.theme_mode, icons: c.icon_style }
+    }
+    fn save(&self) {
+        let mut c = apps::load_config();
+        (c.theme_source, c.theme_style, c.theme_mode, c.icon_style) = (self.source.clone(), self.style.clone(), self.mode.clone(), self.icons.clone());
+        apps::save_config(&c);
+    }
+}
 
 pub struct App {
     pins: Vec<PathBuf>,
@@ -35,6 +55,8 @@ pub struct App {
     icons: HashMap<PathBuf, Option<TextureHandle>>,
     palettes: (Palette, Palette),
     pending_palette: PaletteSlot,
+    look: Look,
+    wall_seed: Option<material_colors::color::Argb>,
     dark: bool,
     media: Media,
     notes: Notifications,
@@ -63,6 +85,7 @@ pub struct App {
     last_sys: Option<(f32, bool, Option<f32>, bool)>,
     usage: HashMap<String, u32>,
     power_open: bool,
+    settings_open: bool,
     power_armed: Option<shell::Power>,
     tint: (u64, Option<Palette>),
     icon_loader: Option<crate::icons::Icons>,
@@ -109,7 +132,10 @@ impl App {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
         };
-        let base = theme::palettes(theme::wallpaper_seed().unwrap_or(theme::BASELINE));
+        let look = Look::load();
+        let wall_seed = theme::wallpaper_seed();
+        let base = theme::palettes_styled(theme::seed_for(&look.source, wall_seed), &look.style);
+        crate::iconstyle::set(&look.icons);
         let pending: PaletteSlot = Arc::new(Mutex::new(None));
         watch_wallpaper(pending.clone(), ctx.clone());
         crate::hook::start(ctx.clone());
@@ -123,6 +149,8 @@ impl App {
             icons: HashMap::new(),
             palettes: base,
             pending_palette: pending,
+            look,
+            wall_seed,
             dark,
             media: Media::start(wake.clone()),
             system: crate::system::System::start(wake.clone()),
@@ -167,6 +195,7 @@ impl App {
             last_sys: None,
             usage: load_usage(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
+            settings_open: std::env::var_os("MONET_SETTINGS").is_some(),
             power_armed: None,
             tint: (u64::MAX, None),
             icon_loader: Some(crate::icons::Icons::start(ctx.clone())),
@@ -180,7 +209,7 @@ impl App {
     fn icon(&mut self, ctx: &egui::Context, exe: &PathBuf) -> Option<TextureHandle> {
         self.icons
             .entry(exe.clone())
-            .or_insert_with(|| apps::icon(exe).map(|img| ctx.load_texture(exe.to_string_lossy(), img, egui::TextureOptions::LINEAR)))
+            .or_insert_with(|| apps::icon(exe).map(|img| crate::iconstyle::load(ctx, &exe.to_string_lossy(), img)))
             .clone()
     }
 }
@@ -194,9 +223,10 @@ fn watch_wallpaper(slot: PaletteSlot, ctx: egui::Context) {
             let stamp = wallpaper_stamp();
             if stamp != last {
                 last = stamp;
-                let seed = theme::wallpaper_seed().unwrap_or(theme::BASELINE);
-                if let Ok(mut s) = slot.lock() {
-                    *s = Some(theme::palettes(seed));
+                if let Some(seed) = theme::wallpaper_seed()
+                    && let Ok(mut s) = slot.lock()
+                {
+                    *s = Some(seed);
                 }
                 ctx.request_repaint();
             }
@@ -233,10 +263,15 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(p) = self.pending_palette.lock().ok().and_then(|mut s| s.take()) {
-            self.palettes = p;
+        if let Some(seed) = self.pending_palette.lock().ok().and_then(|mut s| s.take()) {
+            self.wall_seed = Some(seed);
+            self.restyle();
         }
-        let dark = theme::is_dark_mode();
+        let dark = match self.look.mode.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => theme::is_dark_mode(),
+        };
         self.dark = dark;
         theme::apply(ctx, &self.pal(), dark);
         if self.last_refresh.elapsed() > Duration::from_millis(800) {
@@ -502,7 +537,7 @@ impl App {
                 let entry = &self.entries[e];
                 match tex {
                     Some(t) => {
-                        ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        crate::iconstyle::paint(ui.painter(), rect, &t, &p);
                     }
                     None => {
                         ui.painter().rect_filled(rect, CornerRadius::same(14), p.primary_container);
@@ -566,6 +601,12 @@ impl App {
         }
     }
 
+    /// Rebuilds the palettes after the wallpaper or the look changed.
+    fn restyle(&mut self) {
+        self.palettes = theme::palettes_styled(theme::seed_for(&self.look.source, self.wall_seed), &self.look.style);
+        crate::iconstyle::set(&self.look.icons);
+    }
+
     fn save_pins(&mut self) {
         let mut config = apps::load_config();
         config.pins = self.pins.clone();
@@ -585,6 +626,7 @@ impl App {
         if self.panel_open {
             self.launcher.open = false;
             self.power_open = false;
+            self.settings_open = false;
         } else {
             self.panel_closed_at = Instant::now();
         }
@@ -1046,7 +1088,7 @@ impl App {
                             let irect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 40.0), Vec2::splat(size));
                             match icon_loader.as_mut().and_then(|l| l.get(&ctx, &item.path)) {
                                 Some(t) => {
-                                    ui.painter().image(t.id(), irect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                    crate::iconstyle::paint(ui.painter(), irect, &t, &p);
                                 }
                                 None => {
                                     ui.painter().rect_filled(irect, CornerRadius::same(16), p.container_high);
@@ -1149,6 +1191,11 @@ impl App {
         let cover = self.covers.1.clone();
         let tint = self.media_tint(&now);
         let mut power_open = self.power_open;
+        let mut settings_open = self.settings_open;
+        let mut look = self.look.clone();
+        let autohide = self.config_autohide.clone();
+        let wall = self.wall_seed;
+        let mut settings_out: Option<crate::shade::SettingsOut> = None;
         let mut power_armed = self.power_armed;
         let mut power_run: Option<shell::Power> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-panel"), builder, |vui, _| {
@@ -1180,14 +1227,20 @@ impl App {
                     let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
                     let (settings, power) = crate::shade::header(ui, &p, &st, &clock_text(), &date_text());
                     if settings {
-                        shell::open("ms-settings:");
-                        close = true;
+                        settings_open = !settings_open;
+                        power_open = false;
                     }
                     if power {
+                        settings_open = false;
                         power_open = !power_open;
                         power_armed = None;
                     }
                     ui.add_space(16.0);
+                    if settings_open {
+                        let o = crate::shade::settings_sheet(ui, &p, &mut look, &autohide, wall);
+                        settings_out = Some(o);
+                        return;
+                    }
                     if power_open {
                         let (run, back) = crate::shade::power_sheet(ui, &p, &mut power_armed);
                         if back {
@@ -1246,6 +1299,27 @@ impl App {
         });
         self.power_open = power_open;
         self.power_armed = power_armed;
+        self.settings_open = settings_open;
+        if let Some(o) = settings_out {
+            if o.back {
+                self.settings_open = false;
+            }
+            if o.windows_settings {
+                shell::open("ms-settings:");
+                close = true;
+            }
+            if o.look_changed && look != self.look {
+                self.look = look;
+                self.look.save();
+                self.restyle();
+            }
+            if let Some(a) = o.autohide {
+                let mut c = apps::load_config();
+                c.autohide = a.clone();
+                apps::save_config(&c);
+                self.config_autohide = a;
+            }
+        }
         if let Some(action) = power_run {
             close = true;
             self.power_open = false;

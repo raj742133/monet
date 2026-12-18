@@ -91,10 +91,49 @@ pub fn image_seed(bytes: &[u8]) -> Option<Argb> {
 
 pub const BASELINE: Argb = Argb { alpha: 255, red: 0x67, green: 0x50, blue: 0xA4 };
 
-/// Light and dark palettes for a seed.
+/// Light and dark palettes for a seed (Tonal Spot, Android's default).
 pub fn palettes(seed: Argb) -> (Palette, Palette) {
-    let t = ThemeBuilder::with_source(seed).build();
+    palettes_styled(seed, "tonal")
+}
+
+/// Light and dark palettes for a seed in one of Android's wallpaper styles.
+pub fn palettes_styled(seed: Argb, style: &str) -> (Palette, Palette) {
+    use material_colors::dynamic_color::Variant;
+    let variant = match style {
+        "vibrant" => Variant::Vibrant,
+        "expressive" => Variant::Expressive,
+        "neutral" => Variant::Neutral,
+        "monochrome" => Variant::Monochrome,
+        "fruit" => Variant::FruitSalad,
+        "rainbow" => Variant::Rainbow,
+        _ => Variant::TonalSpot,
+    };
+    let t = ThemeBuilder::with_source(seed).variant(variant).build();
     (role(&t.schemes.light), role(&t.schemes.dark))
+}
+
+/// The colour presets offered next to "Wallpaper" (Pixel-like seeds).
+pub const PRESETS: [(&str, u32); 7] = [
+    ("Lavender", 0x6750A4),
+    ("Ocean", 0x1B6EF3),
+    ("Teal", 0x00897B),
+    ("Forest", 0x3F8F3A),
+    ("Amber", 0xF29F05),
+    ("Coral", 0xF4511E),
+    ("Rose", 0xD81B60),
+];
+
+pub fn argb(rgb: u32) -> Argb {
+    Argb { alpha: 255, red: (rgb >> 16) as u8, green: (rgb >> 8) as u8, blue: rgb as u8 }
+}
+
+/// The seed for a configured source: the wallpaper, or "#RRGGBB".
+pub fn seed_for(source: &str, wallpaper: Option<Argb>) -> Argb {
+    source
+        .strip_prefix('#')
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .map(argb)
+        .unwrap_or_else(|| wallpaper.unwrap_or(BASELINE))
 }
 
 /// Applies a palette to egui's style.

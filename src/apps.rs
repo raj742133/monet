@@ -44,6 +44,31 @@ pub struct Config {
     /// Leave the Windows taskbar visible.
     #[serde(default)]
     pub keep_taskbar: bool,
+    /// Theme colour: "wallpaper" or a seed like "#1B6EF3".
+    #[serde(default = "default_source")]
+    pub theme_source: String,
+    /// Material scheme style: tonal, vibrant, expressive, neutral, monochrome, fruit.
+    #[serde(default = "default_style")]
+    pub theme_style: String,
+    /// "system", "dark" or "light".
+    #[serde(default = "default_mode")]
+    pub theme_mode: String,
+    /// App icons: "original", "squircle" or "themed" (Material You monochrome).
+    #[serde(default = "default_icons")]
+    pub icon_style: String,
+}
+
+fn default_source() -> String {
+    "wallpaper".into()
+}
+fn default_style() -> String {
+    "tonal".into()
+}
+fn default_mode() -> String {
+    "system".into()
+}
+fn default_icons() -> String {
+    "squircle".into()
 }
 
 fn default_autohide() -> String {
@@ -58,7 +83,15 @@ pub fn load_config() -> Config {
     let saved = config_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Config>(&s).ok());
-    saved.unwrap_or_else(|| Config { pins: default_pins(), autohide: default_autohide(), keep_taskbar: false })
+    saved.unwrap_or_else(|| Config {
+        pins: default_pins(),
+        autohide: default_autohide(),
+        keep_taskbar: false,
+        theme_source: default_source(),
+        theme_style: default_style(),
+        theme_mode: default_mode(),
+        icon_style: default_icons(),
+    })
 }
 
 pub fn save_config(config: &Config) {

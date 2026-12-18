@@ -383,3 +383,156 @@ pub fn power_sheet(ui: &mut egui::Ui, p: &Palette, armed: &mut Option<Power>) ->
     ui.allocate_exact_size(Vec2::new(width, rows * (h + gap)), Sense::hover());
     (run, close)
 }
+
+/// A wallpaper-and-style swatch: the circle split into the seed's primary,
+/// secondary and tertiary, as Android's "Wallpaper & style" shows them.
+fn swatch(ui: &mut egui::Ui, c: Pos2, r: f32, cols: (Color32, Color32, Color32), selected: bool, id: Id) -> egui::Response {
+    let rect = Rect::from_center_size(c, Vec2::splat(r * 2.0 + 8.0));
+    let resp = ui.interact(rect, id, Sense::click());
+    let ctx = ui.ctx().clone();
+    let sel = spring(&ctx, id.with("sel"), if selected { 1.0 } else { 0.0 }, motion::DEFAULT);
+    let hover = spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
+    let r = r * (1.0 - 0.12 * sel + 0.05 * hover);
+    let painter = ui.painter();
+    if sel > 0.01 {
+        painter.circle_stroke(c, r + 5.0, Stroke::new(2.5 * sel, cols.0));
+    }
+    // Top half primary, bottom quarters secondary and tertiary.
+    let arc = |a0: f32, a1: f32, col: Color32| {
+        let n = 24;
+        let mut pts = vec![c];
+        for k in 0..=n {
+            let a = a0 + (a1 - a0) * k as f32 / n as f32;
+            pts.push(c + Vec2::angled(a) * r);
+        }
+        painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    };
+    use std::f32::consts::PI;
+    arc(PI, 2.0 * PI, cols.0);
+    arc(PI / 2.0, PI, cols.1);
+    arc(0.0, PI / 2.0, cols.2);
+    if selected {
+        painter.circle_filled(c, r * 0.36, Color32::from_black_alpha(90));
+        painter.text(c, Align2::CENTER_CENTER, "\u{E73E}", icon(r * 0.5), Color32::WHITE);
+    }
+    resp
+}
+
+/// Segmented chips; returns the newly picked value.
+fn chips(ui: &mut egui::Ui, p: &Palette, options: &[(&str, &str)], current: &str, id: &str) -> Option<String> {
+    let width = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
+    let gap = 4.0;
+    let w = (width - gap * (options.len() - 1) as f32) / options.len() as f32;
+    let mut out = None;
+    for (i, (value, label)) in options.iter().enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(row.left() + i as f32 * (w + gap), row.top()), Vec2::new(w, 40.0));
+        let resp = ui.interact(rect, Id::new((id, i)), Sense::click());
+        let on = *value == current;
+        let t = spring(ui.ctx(), Id::new((id, i, "on")), if on { 1.0 } else { 0.0 }, motion::EFFECTS);
+        // Outer corners round, inner corners tight (M3 connected button group).
+        let (l, r) = (if i == 0 { 20u8 } else { (6.0 + 14.0 * t) as u8 }, if i == options.len() - 1 { 20u8 } else { (6.0 + 14.0 * t) as u8 });
+        let fill = mix(if resp.hovered() { mix(p.container_highest, p.on_surface, 0.06) } else { p.container_highest }, p.primary, t);
+        ui.painter().rect_filled(rect, CornerRadius { nw: l, sw: l, ne: r, se: r }, fill);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, *label, medium(12.5), mix(p.on_surface, p.on_primary, t));
+        if resp.clicked() && !on {
+            out = Some((*value).to_owned());
+        }
+    }
+    out
+}
+
+fn section(ui: &mut egui::Ui, p: &Palette, title: &str) {
+    ui.add_space(14.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(r.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, title, medium(13.0), p.primary);
+    ui.add_space(6.0);
+}
+
+/// What the personalise sheet changed.
+#[derive(Default)]
+pub struct SettingsOut {
+    pub look_changed: bool,
+    pub autohide: Option<String>,
+    pub back: bool,
+    pub windows_settings: bool,
+}
+
+/// "Wallpaper & style" for Monet: colour, scheme style, light/dark, app icon
+/// style and dock behaviour.
+pub fn settings_sheet(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look, autohide: &str, wall: Option<material_colors::color::Argb>) -> SettingsOut {
+    use crate::theme;
+    let mut out = SettingsOut::default();
+    let width = ui.available_width();
+    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+    ui.painter().text(head.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Wallpaper & style", bold(22.0), p.on_surface);
+    out.back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("st-close")).clicked();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        section(ui, p, "Colour");
+        let dark = p.surface.r() < 128;
+        let pick = |seed: material_colors::color::Argb| {
+            let (l, d) = theme::palettes_styled(seed, &look.style);
+            let q = if dark { d } else { l };
+            (q.primary, q.secondary_container, q.tertiary)
+        };
+        let mut sources: Vec<(String, material_colors::color::Argb, &str)> = vec![("wallpaper".into(), wall.unwrap_or(theme::BASELINE), "Wallpaper")];
+        for (name, rgb) in theme::PRESETS {
+            sources.push((format!("#{rgb:06X}"), theme::argb(rgb), name));
+        }
+        let per_row = 4;
+        let cell = width / per_row as f32;
+        let rows = sources.len().div_ceil(per_row);
+        let (grid, _) = ui.allocate_exact_size(Vec2::new(width, rows as f32 * 84.0), Sense::hover());
+        for (i, (key, seed, name)) in sources.iter().enumerate() {
+            let c = Pos2::new(grid.left() + cell * ((i % per_row) as f32 + 0.5), grid.top() + 30.0 + 84.0 * (i / per_row) as f32);
+            let resp = swatch(ui, c, 24.0, pick(*seed), look.source == *key, Id::new(("sw", i)));
+            ui.painter().text(c + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, *name, text(11.5), p.on_variant);
+            if i == 0 {
+                ui.painter().circle_filled(c + Vec2::new(17.0, 17.0), 9.0, p.container_highest);
+                ui.painter().text(c + Vec2::new(17.0, 17.0), Align2::CENTER_CENTER, "\u{EB9F}", icon(9.0), p.on_surface);
+            }
+            if resp.clicked() && look.source != *key {
+                look.source = key.clone();
+                out.look_changed = true;
+            }
+        }
+        section(ui, p, "Style");
+        let styles = [("tonal", "Tonal"), ("vibrant", "Vibrant"), ("expressive", "Expressive")];
+        let styles2 = [("neutral", "Neutral"), ("monochrome", "Mono"), ("fruit", "Fruit salad")];
+        if let Some(v) = chips(ui, p, &styles, &look.style, "style1") {
+            look.style = v;
+            out.look_changed = true;
+        }
+        ui.add_space(6.0);
+        if let Some(v) = chips(ui, p, &styles2, &look.style, "style2") {
+            look.style = v;
+            out.look_changed = true;
+        }
+        section(ui, p, "Appearance");
+        if let Some(v) = chips(ui, p, &[("system", "Match Windows"), ("light", "Light"), ("dark", "Dark")], &look.mode, "mode") {
+            look.mode = v;
+            out.look_changed = true;
+        }
+        section(ui, p, "App icons");
+        if let Some(v) = chips(ui, p, &[("original", "Original"), ("squircle", "Squircle"), ("themed", "Themed")], &look.icons, "icons") {
+            look.icons = v;
+            out.look_changed = true;
+        }
+        section(ui, p, "Dock");
+        if let Some(v) = chips(ui, p, &[("smart", "Hide when covered"), ("always", "Auto-hide"), ("never", "Always show")], autohide, "dock") {
+            out.autohide = Some(v);
+        }
+        ui.add_space(18.0);
+        let (b, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
+        ui.painter().rect_filled(b, radius(26.0), if resp.hovered() { mix(p.container_highest, p.on_surface, 0.06) } else { p.container_highest });
+        ui.painter().text(b.left_center() + Vec2::new(26.0, 0.0), Align2::CENTER_CENTER, "\u{E713}", icon(16.0), p.on_surface);
+        ui.painter().text(b.left_center() + Vec2::new(48.0, 0.0), Align2::LEFT_CENTER, "Windows Settings", medium(14.0), p.on_surface);
+        ui.painter().text(b.right_center() - Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, "\u{E8A7}", icon(12.0), p.on_variant);
+        if resp.clicked() {
+            out.windows_settings = true;
+        }
+        ui.add_space(12.0);
+    });
+    out
+}

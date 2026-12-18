@@ -64,7 +64,7 @@ impl Icons {
         let batch = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
         for (path, img) in batch {
             self.pending.remove(&path);
-            let tex = img.map(|i| ctx.load_texture(path.to_string_lossy(), i, egui::TextureOptions::LINEAR));
+            let tex = img.map(|i| crate::iconstyle::load(ctx, &path.to_string_lossy(), i));
             self.loaded.insert(path, tex);
         }
     }
