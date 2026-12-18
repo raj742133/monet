@@ -71,7 +71,7 @@ pub fn thumbnail(id: &str) -> Option<Vec<u8>> {
 pub fn download(id: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::temp_dir().join("monet-cache");
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("{id}.m4a"));
+    let path = dir.join(format!("{id}.webm"));
     if path.metadata().is_ok_and(|m| m.len() > 10_000) {
         return Some(path);
     }
@@ -177,9 +177,9 @@ fn ytdlp() -> Option<std::path::PathBuf> {
 fn download_with_ytdlp(id: &str, dir: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::os::windows::process::CommandExt;
     let exe = ytdlp()?;
-    let out = dir.join(format!("{id}.m4a"));
+    let out = dir.join(format!("{id}.webm"));
     let status = std::process::Command::new(exe)
-        .args(["-f", "140/bestaudio[ext=m4a]", "--no-playlist", "--no-progress", "--quiet", "-o"])
+        .args(["-f", "251/250/bestaudio[ext=webm]", "--no-playlist", "--no-progress", "--quiet", "-o"])
         .arg(&out)
         .arg(format!("https://music.youtube.com/watch?v={id}"))
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW

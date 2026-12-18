@@ -209,7 +209,11 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
             if std::env::var_os("MONET_DEBUG").is_some() {
                 let st = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0);
                 let pos = o.player.PlaybackSession().and_then(|s| s.Position()).map(|t| t.Duration / 10_000_000);
-                let _ = std::fs::write(std::env::temp_dir().join("monet-media.log"), format!("state={st:?} pos_s={pos:?}"));
+                let dur = o.player.PlaybackSession().and_then(|s| s.NaturalDuration()).map(|t| t.Duration / 10_000_000);
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-media.log")) {
+                    let _ = writeln!(f, "state={st:?} pos_s={pos:?} dur_s={dur:?} idx={}", o.index);
+                }
             }
             if let Ok(mut n) = now.lock() {
                 n.playing = playing;
