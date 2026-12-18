@@ -3,7 +3,9 @@
 mod apps;
 mod hook;
 mod icons;
+mod island;
 mod launcher;
+mod live;
 mod media;
 mod motion;
 mod notifications;

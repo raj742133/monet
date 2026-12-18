@@ -264,3 +264,54 @@ pub fn power(action: Power) {
         Power::Shutdown => shutdown(&["/s", "/t", "0"]),
     }
 }
+
+/// Windows 11 frames every top-level window with a 1 px border and rounded
+/// corners, and with OpenGL it may ignore the surface's alpha, which shows our
+/// transparent margins as a black box. This turns both off for our window
+/// titled `title`: no border, no system rounding, and per-pixel alpha through
+/// blur-behind with an empty region (the classic trick for GL windows). Cheap
+/// to call every frame: it only touches a window once.
+pub fn clean_window(title: &str) {
+    use std::{collections::HashMap, sync::Mutex};
+    use windows::Win32::{
+        Graphics::{
+            Dwm::{DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmEnableBlurBehindWindow, DwmSetWindowAttribute},
+            Gdi::{CreateRectRgn, DeleteObject},
+        },
+        UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId},
+    };
+    static DONE: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: lookups and DWM attributes on our own window.
+    unsafe {
+        let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != std::process::id() {
+            return;
+        }
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = done.get_or_insert_with(HashMap::new);
+        if map.get(title) == Some(&(h.0 as isize)) {
+            return;
+        }
+        map.insert(title.to_owned(), h.0 as isize);
+        let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4);
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, (&corner as *const _ as *const u32).cast(), 4);
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let bb = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: true.into(), hRgnBlur: region, fTransitionOnMaximized: false.into() };
+        let _ = DwmEnableBlurBehindWindow(h, &bb);
+        let _ = DeleteObject(region.into());
+    }
+}
+
+/// A soft system chime (timer finished).
+pub fn chime() {
+    use windows::Win32::{System::Diagnostics::Debug::MessageBeep, UI::WindowsAndMessaging::MB_ICONASTERISK};
+    // SAFETY: plays a system sound.
+    unsafe {
+        let _ = MessageBeep(MB_ICONASTERISK);
+    }
+}
