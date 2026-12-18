@@ -63,7 +63,16 @@ pub fn stream(id: &str) -> Option<(String, String)> {
 pub fn thumbnail(id: &str) -> Option<Vec<u8>> {
     let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(6)).build().ok()?;
     let r = http.get(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")).send().ok()?.error_for_status().ok()?;
-    r.bytes().ok().map(|b| b.to_vec())
+    let bytes = r.bytes().ok()?.to_vec();
+    // hqdefault is 4:3 with the 16:9 frame letterboxed; album art is the
+    // square in its middle.
+    let img = image::load_from_memory(&bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let side = (h * 3 / 4).min(w);
+    let square = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    let mut out = std::io::Cursor::new(Vec::new());
+    square.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }
 
 /// Downloads the track's audio to the cache folder (media foundation rejects

@@ -14,13 +14,19 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<AppItem>) {
     for entry in read.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            let dir = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // Admin consoles are not apps people launch from a drawer.
+            if matches!(dir.as_str(), "administrative tools" | "windows tools" | "startup") {
+                continue;
+            }
             if depth < 4 {
                 walk(&path, depth + 1, out);
             }
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let lower = name.to_lowercase();
-            if lower.contains("uninstall") || lower.contains("readme") || lower.contains("license") {
+            const JUNK: [&str; 12] = ["uninstall", "readme", "license", "documentation", "help", "website", "release notes", "manual", "faq", "what's new", "changelog", "support"];
+            if JUNK.iter().any(|j| lower.contains(j)) {
                 continue;
             }
             out.push(AppItem { name, lower, path });

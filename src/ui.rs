@@ -24,6 +24,7 @@ pub const DOCK_MAX_W: f32 = 1100.0;
 const ICON: f32 = 46.0;
 const SLOT: f32 = 58.0;
 const MAGNIFY: f32 = 0.55;
+const STATUS_W: f32 = 178.0;
 
 type PaletteSlot = Arc<Mutex<Option<(Palette, Palette)>>>;
 
@@ -57,6 +58,9 @@ pub struct App {
     seen_notes: Option<std::collections::HashSet<u32>>,
     headsup: Option<(crate::notifications::Item, Instant)>,
     dock_styled: bool,
+    hud: Option<(u8, f32, Instant)>,
+    last_sys: Option<(f32, bool, Option<f32>, bool)>,
+    usage: HashMap<String, u32>,
     power_open: bool,
     power_armed: Option<shell::Power>,
     tint: (u64, Option<Palette>),
@@ -126,6 +130,9 @@ impl App {
             seen_notes: None,
             headsup: None,
             dock_styled: false,
+            hud: None,
+            last_sys: None,
+            usage: load_usage(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
             power_armed: None,
             tint: (u64::MAX, None),
@@ -264,6 +271,7 @@ impl eframe::App for App {
             self.corner_since = None;
         }
         self.watch_notifications();
+        self.watch_system();
         self.island(ctx);
         if self.launcher.open {
             self.launcher(ctx);
@@ -272,6 +280,23 @@ impl eframe::App for App {
         if self.panel_open || shade > 0.01 {
             self.panel(ctx, shade);
         }
+    }
+}
+
+fn usage_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Monet").join("usage.json"))
+}
+
+/// How often each launcher entry was opened (for the Frequent row).
+fn load_usage() -> HashMap<String, u32> {
+    usage_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_usage(u: &HashMap<String, u32>) {
+    if let Some(p) = usage_path()
+        && let Ok(t) = serde_json::to_string(u)
+    {
+        let _ = std::fs::write(p, t);
     }
 }
 
@@ -315,9 +340,10 @@ impl App {
         let ctx = &ctx;
         let p = self.pal();
         let n = self.entries.len();
-        // Slots: app drawer, the apps, the notification bell.
+        // Slots: app drawer, the apps, then the status pill (clock, radios,
+        // battery, notifications) that stands in for the hidden taskbar's tray.
         let slots = n + 2;
-        let width = (slots as f32 * SLOT + 44.0).min(DOCK_MAX_W);
+        let width = ((slots - 1) as f32 * SLOT + STATUS_W + 52.0).min(DOCK_MAX_W);
         let (sw, sh) = screen(ctx);
         let ppp = ctx.pixels_per_point().max(0.5);
         let bar_h = ICON + 22.0;
@@ -378,22 +404,29 @@ impl App {
                 let grow = k as f32 * 2.0;
                 ui.painter().rect_filled(bar.expand(grow).translate(Vec2::new(0.0, 2.0)), CornerRadius::same((28.0 + grow) as u8), Color32::from_black_alpha(10));
             }
-            pill(ui, bar, p.container, 28.0);
-            ui.painter().rect_stroke(bar, CornerRadius::same(28), Stroke::new(1.0, p.outline.gamma_multiply(0.25)), egui::StrokeKind::Inside);
+            pill(ui, bar, p.container, bar.height() / 2.0);
+            ui.painter().rect_stroke(bar, CornerRadius::same((bar.height() / 2.0) as u8), Stroke::new(1.0, p.outline_variant.gamma_multiply(0.6)), egui::StrokeKind::Inside);
 
             let pointer = if self.dock_hover { ui.input(|i| i.pointer.hover_pos()) } else { None };
-            let start_x = bar.center().x - slots as f32 * SLOT / 2.0;
+            let start_x = bar.left() + 14.0;
             for i in 0..slots {
+                if i == slots - 1 {
+                    let pill = Rect::from_min_max(Pos2::new(bar.right() - 8.0 - STATUS_W, bar.top() + 8.0), Pos2::new(bar.right() - 8.0, bar.bottom() - 8.0));
+                    if status_pill(ui, &p, pill, &self.system, self.notes.state.lock().map(|s| s.items.len()).unwrap_or(0), self.panel_open).clicked() {
+                        bell = true;
+                    }
+                    continue;
+                }
                 let cx = start_x + (i as f32 + 0.5) * SLOT;
                 let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - cx).abs() / (SLOT * 2.2))).max(0.0));
-                let scale = 1.0 + MAGNIFY * near * near;
+                let scale = crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST);
                 let size = ICON * scale;
                 let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
                 let id = Id::new(("slot", i));
                 let resp = ui.interact(rect, id, Sense::click());
-                if i == 0 || i == slots - 1 {
-                    // App drawer first, notification bell last: tonal squircles.
-                    let is_bell = i == slots - 1;
+                if i == 0 {
+                    // App drawer first: a tonal squircle.
+                    let is_bell = false;
                     let on = if is_bell { self.panel_open } else { self.launcher.open };
                     let fill = if on { p.primary } else if resp.hovered() { p.primary_container } else { p.container_high };
                     let ink = if on { p.on_primary } else { p.on_primary_container };
@@ -411,11 +444,6 @@ impl App {
                         if is_bell { bell = true } else { drawer = true }
                     }
                     tooltip(ui, &p, rect, resp.hovered(), if is_bell { "Notifications  Win+N" } else { "Apps  Win" });
-                    if i == slots - 1 && n > 0 {
-                        // Divider before the bell.
-                        let x = cx - SLOT / 2.0;
-                        ui.painter().line_segment([Pos2::new(x, bar.top() + 14.0), Pos2::new(x, bar.bottom() - 14.0)], Stroke::new(1.0, p.outline.gamma_multiply(0.4)));
-                    }
                     continue;
                 }
                 let e = i - 1;
@@ -506,6 +534,7 @@ impl App {
         self.panel_focused = false;
         if self.panel_open {
             self.launcher.open = false;
+            self.power_open = false;
         } else {
             self.panel_closed_at = Instant::now();
         }
@@ -543,9 +572,10 @@ impl App {
         let (sw, _) = screen(ctx);
         let now = self.media.now.lock().map(|n| n.clone()).unwrap_or_default();
         let heads = if self.island.expanded { None } else { self.headsup.as_ref().map(|h| h.0.clone()) };
+        let hud = if self.island.expanded || heads.is_some() || self.panel_open { None } else { self.hud };
         let heads_icon = heads.as_ref().and_then(|it| self.app_icon(ctx, &it.app));
         let mut open_shade = false;
-        let (collapsed_w, collapsed_h) = if heads.is_some() { (380.0, 66.0) } else if now.active { (260.0, 38.0) } else { (150.0, 36.0) };
+        let (collapsed_w, collapsed_h) = if hud.is_some() { (300.0, 44.0) } else if heads.is_some() { (380.0, 66.0) } else if now.active { (260.0, 38.0) } else { (150.0, 36.0) };
         let (full_w, full_h) = (400.0, if self.island.results_open { 380.0 } else { 178.0 });
         let target = if self.island.expanded { 1.0 } else { 0.0 };
         let t = ctx.animate_value_with_time(Id::new("island_t"), target, 0.22);
@@ -592,7 +622,23 @@ impl App {
                 if bg.clicked() && !island.expanded {
                     if heads.is_some() { open_shade = true } else { toggle = true }
                 }
-                if let Some(it) = heads.as_ref().filter(|_| ease < 0.5) {
+                if let Some((kind, value, _)) = hud.filter(|_| ease < 0.5) {
+                    // Live activity: level of volume / brightness, or charging.
+                    let glyph = match kind {
+                        0 if value == 0.0 => "\u{E74F}",
+                        0 => "\u{E995}",
+                        1 => "\u{E706}",
+                        _ => "\u{EBB5}",
+                    };
+                    let accent = if kind == 2 { Color32::from_rgb(0x8B, 0xE0, 0x8A) } else { p.primary };
+                    ui.painter().text(Pos2::new(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(16.0), accent);
+                    let shown = crate::motion::spring(ctx, Id::new(("hud", kind)), value, crate::motion::DEFAULT).clamp(0.0, 1.0);
+                    let track = Rect::from_min_max(Pos2::new(r.left() + 46.0, r.center().y - 3.0), Pos2::new(r.right() - 58.0, r.center().y + 3.0));
+                    ui.painter().rect_filled(track, CornerRadius::same(3), Color32::from_gray(60));
+                    ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown, track.bottom())), CornerRadius::same(3), accent);
+                    let label = if kind == 2 { format!("{}%", (value * 100.0).round() as i32) } else { format!("{}", (value * 100.0).round() as i32) };
+                    ui.painter().text(Pos2::new(r.right() - 18.0, r.center().y), Align2::RIGHT_CENTER, label, crate::shade::medium(13.0), Color32::WHITE);
+                } else if let Some(it) = heads.as_ref().filter(|_| ease < 0.5) {
                     // Heads-up notification.
                     let ic = Rect::from_center_size(Pos2::new(r.left() + 33.0, r.center().y), Vec2::splat(34.0));
                     match heads_icon.as_ref() {
@@ -692,11 +738,15 @@ impl App {
     fn launcher(&mut self, ctx: &egui::Context) {
         let p = self.pal();
         let (sw, sh) = screen(ctx);
-        let (w, h) = (760.0, 560.0);
+        let (w, h) = (860.0, 640.0);
         let opened_at = self.launcher.opened_at.unwrap_or_else(Instant::now);
         let mut launch: Option<PathBuf> = None;
         let mut pin: Option<PathBuf> = None;
         let mut close = false;
+        let mut power = false;
+        // Entrance: rise and grow on the expressive spring.
+        let enter = crate::motion::spring(ctx, Id::new("launcher-enter"), 1.0, crate::motion::DEFAULT);
+        let y = (sh - h) / 2.0 - 40.0 + (1.0 - enter) * 40.0;
         let builder = ViewportBuilder::default()
             .with_title("Monet launcher")
             .with_decorations(false)
@@ -705,15 +755,16 @@ impl App {
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size([w, h])
-            .with_position([(sw - w) / 2.0, (sh - h) / 2.0 - 60.0]);
-        let mut icons: Vec<(PathBuf, Option<TextureHandle>)> = Vec::new();
+            .with_position([(sw - w) / 2.0, y]);
         let items = self.launcher.items.clone();
+        let usage = self.usage.clone();
         let mut query = std::mem::take(&mut self.launcher.query);
         let mut selected = self.launcher.selected;
         let mut was_focused = self.launcher.was_focused;
         let mut icon_loader = self.icon_loader.take();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-launcher"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
+            place(&ctx, "launcher", Pos2::new((sw - w) / 2.0, y), None);
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
@@ -725,102 +776,141 @@ impl App {
             } else if was_focused && !egui::Popup::is_any_open(&ctx) {
                 close = true;
             }
-            let hits = crate::launcher::filter(&items, &query);
-            let cols = 6usize;
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                selected = (selected + 1).min(hits.len().saturating_sub(1));
+            // With no query: frequent apps first, then everything A-Z.
+            let mut sections: Vec<(&str, Vec<crate::launcher::AppItem>)> = Vec::new();
+            if query.trim().is_empty() {
+                let mut freq: Vec<&crate::launcher::AppItem> = items.iter().filter(|i| usage.get(&i.path.to_string_lossy().to_string()).copied().unwrap_or(0) > 0).collect();
+                freq.sort_by_key(|i| std::cmp::Reverse(usage.get(&i.path.to_string_lossy().to_string()).copied().unwrap_or(0)));
+                freq.truncate(6);
+                if !freq.is_empty() {
+                    sections.push(("Frequent", freq.into_iter().cloned().collect()));
+                }
+                let mut all = items.clone();
+                all.sort_by(|a, b| a.lower.cmp(&b.lower));
+                all.dedup_by(|a, b| a.lower == b.lower);
+                sections.push(("All apps", all));
+            } else {
+                sections.push(("Results", crate::launcher::filter(&items, &query).into_iter().cloned().collect()));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            let flat: Vec<&crate::launcher::AppItem> = sections.iter().flat_map(|s| s.1.iter()).collect();
+            let cols = 6usize;
+            let count = flat.len();
+            let key = |k| ctx.input(|i| i.key_pressed(k));
+            if key(egui::Key::ArrowRight) {
+                selected = (selected + 1).min(count.saturating_sub(1));
+            }
+            if key(egui::Key::ArrowLeft) {
                 selected = selected.saturating_sub(1);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                selected = (selected + cols).min(hits.len().saturating_sub(1));
+            if key(egui::Key::ArrowDown) {
+                selected = (selected + cols).min(count.saturating_sub(1));
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            if key(egui::Key::ArrowUp) {
                 selected = selected.saturating_sub(cols);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some(item) = hits.get(selected)
+            if key(egui::Key::Enter)
+                && let Some(item) = flat.get(selected)
             {
                 launch = Some(item.path.clone());
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let r = ui.max_rect().shrink(4.0);
-                ui.painter().rect_filled(r, CornerRadius::same(36), p.surface);
-                ui.painter().rect_stroke(r, CornerRadius::same(36), Stroke::new(1.0, p.outline.gamma_multiply(0.3)), egui::StrokeKind::Inside);
-                let field = Rect::from_min_size(r.min + Vec2::new(24.0, 24.0), Vec2::new(r.width() - 48.0, 52.0));
-                ui.painter().rect_filled(field, CornerRadius::same(26), p.container_high);
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(Vec2::new(20.0, 0.0))));
+                let r = ui.max_rect().shrink(8.0);
+                for k in 1..=3 {
+                    ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(40 + k * 2), Color32::from_black_alpha(14));
+                }
+                ui.painter().rect_filled(r, CornerRadius::same(40), p.container_low);
+                // Search bar: a full pill with the power button at its end.
+                let field = Rect::from_min_size(r.min + Vec2::new(24.0, 24.0), Vec2::new(r.width() - 48.0, 60.0));
+                ui.painter().rect_filled(field, CornerRadius::same(30), p.container_highest);
+                ui.painter().text(field.left_center() + Vec2::new(30.0, 0.0), Align2::CENTER_CENTER, "\u{E721}", icon_font(18.0), p.on_variant);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(field.min + Vec2::new(54.0, 0.0), field.max - Vec2::new(70.0, 0.0))));
                 let edit = child.add_sized(
-                    Vec2::new(field.width() - 40.0, field.height()),
-                    egui::TextEdit::singleline(&mut query).hint_text("Search apps").frame(egui::Frame::NONE).font(FontId::proportional(18.0)).vertical_align(egui::Align::Center),
+                    Vec2::new(field.width() - 124.0, field.height()),
+                    egui::TextEdit::singleline(&mut query).hint_text("Search apps").frame(egui::Frame::NONE).font(crate::shade::text(18.0)).vertical_align(egui::Align::Center),
                 );
                 edit.request_focus();
                 if edit.changed() {
                     selected = 0;
                 }
-                let grid = Rect::from_min_max(Pos2::new(r.left() + 24.0, field.bottom() + 18.0), Pos2::new(r.right() - 24.0, r.bottom() - 20.0));
+                if crate::shade::icon_button(ui, field.right_center() - Vec2::new(32.0, 0.0), 44.0, "\u{E7E8}", p.primary_container, p.on_primary_container, Id::new("launcher-power")).on_hover_text("Power").clicked() {
+                    power = true;
+                }
+                let grid = Rect::from_min_max(Pos2::new(r.left() + 20.0, field.bottom() + 14.0), Pos2::new(r.right() - 20.0, r.bottom() - 16.0));
                 let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
-                let cell = Vec2::new(grid.width() / cols as f32, 108.0);
+                let cell = Vec2::new(grid.width() / cols as f32, 112.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut g, |ui| {
-                    let rows = hits.len().div_ceil(cols);
-                    let origin = ui.cursor().min;
-                    ui.allocate_space(Vec2::new(grid.width(), rows as f32 * cell.y));
-                    let view = ui.clip_rect();
-                    for (i, item) in hits.iter().enumerate() {
-                        let (row, col) = (i / cols, i % cols);
-                        let rect = Rect::from_min_size(origin + Vec2::new(col as f32 * cell.x, row as f32 * cell.y), cell).shrink(4.0);
-                        if !rect.intersects(view) {
-                            continue;
-                        }
-                        let resp = ui.interact(rect, Id::new(("app", i)), Sense::click());
-                        if resp.hovered() {
-                            selected = i;
-                        }
-                        if i == selected {
-                            ui.painter().rect_filled(rect, CornerRadius::same(22), p.primary_container);
-                            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
+                    let mut index = 0usize;
+                    for (title, list) in &sections {
+                        let (head, _) = ui.allocate_exact_size(Vec2::new(grid.width(), 34.0), Sense::hover());
+                        ui.painter().text(head.left_center() + Vec2::new(12.0, 2.0), Align2::LEFT_CENTER, *title, crate::shade::medium(14.0), p.primary);
+                        let rows = list.len().div_ceil(cols);
+                        let origin = ui.cursor().min;
+                        ui.allocate_space(Vec2::new(grid.width(), rows as f32 * cell.y));
+                        let view = ui.clip_rect();
+                        for (k, item) in list.iter().enumerate() {
+                            let i = index + k;
+                            let rect = Rect::from_min_size(origin + Vec2::new((k % cols) as f32 * cell.x, (k / cols) as f32 * cell.y), cell).shrink(4.0);
+                            if !rect.intersects(view) {
+                                continue;
+                            }
+                            let id = Id::new(("app", title, k));
+                            let resp = ui.interact(rect, id, Sense::click());
+                            if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                selected = i;
+                            }
+                            let sel = crate::motion::spring(&ctx, id.with("sel"), if i == selected { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+                            let press = crate::motion::spring(&ctx, id.with("press"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, crate::motion::FAST);
+                            if sel > 0.01 {
+                                ui.painter().rect_filled(rect, CornerRadius::same((28.0 - 8.0 * sel) as u8), p.secondary_container.gamma_multiply(sel));
+                            }
+                            if i == selected && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
                                 ui.scroll_to_rect(rect, None);
                             }
-                        }
-                        let tex = icon_loader.as_mut().and_then(|l| l.get(&ctx, &item.path));
-                        let irect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 36.0), Vec2::splat(44.0));
-                        match tex {
-                            Some(t) => {
-                                ui.painter().image(t.id(), irect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                            let size = 52.0 * (1.0 + 0.08 * sel - 0.1 * press);
+                            let irect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 40.0), Vec2::splat(size));
+                            match icon_loader.as_mut().and_then(|l| l.get(&ctx, &item.path)) {
+                                Some(t) => {
+                                    ui.painter().image(t.id(), irect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                }
+                                None => {
+                                    ui.painter().rect_filled(irect, CornerRadius::same(16), p.container_high);
+                                    let letter = item.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('•').to_uppercase().to_string();
+                                    ui.painter().text(irect.center(), Align2::CENTER_CENTER, letter, crate::shade::medium(20.0), p.on_variant);
+                                }
                             }
-                            None => {
-                                ui.painter().rect_filled(irect, CornerRadius::same(12), p.secondary_fill());
-                            }
-                        }
-                        let color = if i == selected { p.on_primary_container } else { p.on_surface };
-                        ui.painter().text(Pos2::new(rect.center().x, rect.top() + 74.0), Align2::CENTER_TOP, clip(&item.name, 15), FontId::proportional(12.5), color);
-                        if resp.clicked() {
-                            launch = Some(item.path.clone());
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Open").clicked() {
+                            let color = if i == selected { p.on_secondary_container } else { p.on_surface };
+                            ui.painter().text(Pos2::new(rect.center().x, rect.top() + 78.0), Align2::CENTER_TOP, clip(&item.name, 16), crate::shade::text(12.5), color);
+                            if resp.clicked() {
                                 launch = Some(item.path.clone());
-                                ui.close();
                             }
-                            if ui.button("Pin to dock").clicked() {
-                                pin = Some(item.path.clone());
-                                ui.close();
-                            }
-                        });
+                            resp.context_menu(|ui| {
+                                if ui.button("Open").clicked() {
+                                    launch = Some(item.path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Pin to dock").clicked() {
+                                    pin = Some(item.path.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                        index += list.len();
+                        ui.add_space(6.0);
                     }
-                    if hits.is_empty() {
-                        ui.label(egui::RichText::new("No apps found").color(p.on_variant));
+                    if count == 0 {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| ui.label(egui::RichText::new("No apps found").color(p.on_variant).size(15.0)));
                     }
                 });
             });
-            icons.clear();
         });
         self.launcher.query = query;
         self.launcher.selected = selected;
         self.launcher.was_focused = was_focused;
         self.icon_loader = icon_loader;
         if let Some(path) = launch {
+            *self.usage.entry(path.to_string_lossy().to_string()).or_insert(0) += 1;
+            save_usage(&self.usage);
             shell::open(&path.to_string_lossy());
             close = true;
         }
@@ -830,9 +920,19 @@ impl App {
             self.pins.push(exe);
             self.save_pins();
         }
+        if power {
+            close = true;
+            self.power_open = true;
+            self.panel_closed_at = Instant::now() - Duration::from_secs(10);
+            if !self.panel_open {
+                self.toggle_panel();
+            }
+            self.power_open = true;
+        }
         if close {
             debug_log(&format!("launcher closed (was_focused={was_focused})"));
             self.launcher.open = false;
+            crate::motion::snap(ctx, Id::new("launcher-enter"), 0.0);
         }
     }
 
@@ -1031,6 +1131,28 @@ impl App {
         self.icon(ctx, &exe)
     }
 
+    /// Volume, brightness and charger changes show as a live activity in the island.
+    fn watch_system(&mut self) {
+        let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
+        let now = (st.volume, st.muted, st.brightness, st.charging);
+        if let Some(last) = self.last_sys
+            && last != now
+        {
+            if (last.0 - now.0).abs() > 0.001 || last.1 != now.1 {
+                self.hud = Some((0, if st.muted { 0.0 } else { st.volume }, Instant::now()));
+            } else if last.2 != now.2 {
+                self.hud = Some((1, st.brightness.unwrap_or(0.0), Instant::now()));
+            } else if !last.3 && now.3 {
+                self.hud = Some((2, f32::from(st.battery.unwrap_or(0)) / 100.0, Instant::now()));
+            }
+        }
+        self.last_sys = Some(now);
+        let keep = if self.hud.is_some_and(|h| h.0 == 2) { 3.0 } else { 1.6 };
+        if self.hud.is_some_and(|h| h.2.elapsed().as_secs_f32() > keep) {
+            self.hud = None;
+        }
+    }
+
     /// New notifications pop up in the island for a few seconds (heads-up).
     fn watch_notifications(&mut self) {
         let Ok(state) = self.notes.state.lock().map(|s| s.clone()) else { return };
@@ -1116,6 +1238,41 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
     }
 }
 
+
+/// The dock's status pill: Wi-Fi, volume, battery, clock and a notification
+/// count, the tray the hidden taskbar used to show. Opens the shade.
+fn status_pill(ui: &mut egui::Ui, p: &Palette, rect: Rect, sys: &crate::system::System, notes: usize, open: bool) -> egui::Response {
+    let st = sys.state.lock().map(|s| *s).unwrap_or_default();
+    let id = Id::new("status-pill");
+    let resp = ui.interact(rect, id, Sense::click());
+    let ctx = ui.ctx().clone();
+    let on = crate::motion::spring(&ctx, id.with("on"), if open { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+    let hover = crate::motion::spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+    let press = crate::motion::spring(&ctx, id.with("p"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, crate::motion::FAST);
+    let fill = crate::shade::mix(p.container_highest, p.primary, on);
+    let ink = crate::shade::mix(p.on_surface, p.on_primary, on);
+    let shown = rect.shrink(press * 2.0);
+    ui.painter().rect_filled(shown, CornerRadius::same((shown.height() / 2.0 - press * 6.0) as u8), crate::shade::mix(fill, ink, 0.07 * hover));
+    let mut x = shown.left() + 18.0;
+    let y = shown.center().y;
+    let wifi = if st.airplane { "\u{E709}" } else if st.wifi == Some(true) { "\u{E701}" } else { "\u{E701}" };
+    let vol = if st.muted || st.volume == 0.0 { "\u{E74F}" } else if st.volume < 0.34 { "\u{E992}" } else if st.volume < 0.67 { "\u{E994}" } else { "\u{E995}" };
+    for g in [wifi, vol] {
+        ui.painter().text(Pos2::new(x, y), Align2::CENTER_CENTER, g, icon_font(15.0), ink);
+        x += 24.0;
+    }
+    if let Some(b) = st.battery {
+        ui.painter().text(Pos2::new(x, y), Align2::CENTER_CENTER, if st.charging { "\u{EBB5}" } else { "\u{EBAA}" }, icon_font(15.0), ink);
+        x += 12.0;
+        ui.painter().text(Pos2::new(x, y), Align2::LEFT_CENTER, format!("{b}%"), crate::shade::medium(11.5), ink);
+    }
+    ui.painter().text(Pos2::new(shown.right() - 16.0, y), Align2::RIGHT_CENTER, clock_text(), crate::shade::bold(15.0), ink);
+    if notes > 0 {
+        dot(ui, shown.right_top() + Vec2::new(-6.0, 2.0), notes, p);
+    }
+    tooltip(ui, p, rect, resp.hovered(), &format!("{}  ·  Win+N", date_text()));
+    resp
+}
 
 /// A Material plain tooltip above the hovered dock item.
 fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {

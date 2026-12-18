@@ -141,7 +141,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
     let mut airplane_restore: Vec<RadioKind> = Vec::new();
     let mut ticks = 0u32;
     loop {
-        match rx.recv_timeout(Duration::from_secs(2)) {
+        match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Cmd::ToggleWifi) => toggle(&radios, RadioKind::WiFi),
             Ok(Cmd::ToggleBluetooth) => toggle(&radios, RadioKind::Bluetooth),
             Ok(Cmd::ToggleAirplane) => {
