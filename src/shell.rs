@@ -135,6 +135,13 @@ pub fn restore_taskbar() {
 }
 
 /// Cursor position in physical pixels.
+/// The left mouse button is down (anywhere).
+pub fn left_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // SAFETY: reads the key state.
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
+}
+
 pub fn cursor() -> (f32, f32) {
     use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
     let mut pt = POINT::default();
@@ -307,9 +314,10 @@ pub fn clean_window(title: &str) {
         }
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let map = done.get_or_insert_with(HashMap::new);
-        // Windows can restore the frame after style changes: re-assert it
-        // every couple of seconds (and at once for a new window).
-        if map.get(title).is_some_and(|(hw, at)| *hw == h.0 as isize && at.elapsed() < std::time::Duration::from_secs(2)) {
+        // Once per window: re-applying the frame change and blur every few
+        // seconds made Windows repaint the window, a visible flicker. (The
+        // style check above still catches a frame coming back.)
+        if map.get(title).is_some_and(|(hw, _)| *hw == h.0 as isize) {
             return;
         }
         map.insert(title.to_owned(), (h.0 as isize, std::time::Instant::now()));

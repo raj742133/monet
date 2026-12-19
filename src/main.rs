@@ -2,6 +2,7 @@
 
 mod apps;
 mod capture;
+mod claude;
 mod clipboard;
 mod downloads;
 mod emoji;

@@ -21,6 +21,9 @@ use crate::{
 pub const DOCK_H: f32 = 118.0;
 /// Transparent, click-through room above the bar for its menus.
 const MENU_ROOM: f32 = 300.0;
+/// The island's fixed window: room for the largest expanded page.
+const ISLAND_W: f32 = 500.0;
+const ISLAND_H: f32 = 470.0;
 pub const DOCK_MAX_W: f32 = 1100.0;
 const ICON: f32 = 46.0;
 const SLOT: f32 = 58.0;
@@ -62,6 +65,7 @@ pub struct App {
     dark: bool,
     media: Media,
     library: crate::library::Library,
+    claude: std::sync::Arc<std::sync::Mutex<crate::claude::Usage>>,
     notes: Notifications,
     system: crate::system::System,
     live: crate::live::Live,
@@ -191,6 +195,12 @@ struct Island {
     /// The Library view replaces "Up next" (0 liked, 1 playlists, 2 recent).
     lib_open: bool,
     lib_tab: u8,
+    /// The pointer touched the top edge: the island takes clicks until the
+    /// pointer leaves it. Otherwise clicks fall through to what is below
+    /// (browser tabs).
+    armed: bool,
+    passthrough: bool,
+    top_since: Option<Instant>,
 }
 
 impl App {
@@ -222,6 +232,7 @@ impl App {
             dark,
             media: Media::start(wake.clone()),
             library: crate::library::Library::start(wake.clone()),
+            claude: crate::claude::start(wake.clone()),
             system: crate::system::System::start(wake.clone()),
             live: crate::live::Live::start(wake.clone()),
             notes: Notifications::start(wake),
@@ -245,7 +256,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0 },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -602,7 +613,10 @@ impl App {
         }
 
         let ease = shown * shown * (3.0 - 2.0 * shown);
-        let y = sh - DOCK_H - 4.0 + (1.0 - ease) * (DOCK_H + 10.0);
+        // The window stays put; the bar slides inside it (moving the window
+        // every frame showed stale frames around the dock).
+        let y = sh - DOCK_H - 4.0;
+        let drop = ((1.0 - ease) * (DOCK_H + 10.0)).round();
         place(ctx, "dock", Pos2::new((sw - width) / 2.0, y - MENU_ROOM), Some(Vec2::new(width, DOCK_H + MENU_ROOM)));
 
         let mut activate: Option<usize> = None;
@@ -614,7 +628,7 @@ impl App {
         let counts = self.notification_counts();
         {
             let ui = &mut *root;
-            let area = ui.max_rect();
+            let area = ui.max_rect().translate(Vec2::new(0.0, drop));
             let bar = Rect::from_min_max(Pos2::new(area.left() + 6.0, area.bottom() - bar_h - 6.0), Pos2::new(area.right() - 6.0, area.bottom() - 6.0));
             // Soft shadow, then the bar.
             for k in 1..=4 {
@@ -968,11 +982,58 @@ impl App {
         // Our own player lists what plays next under the search field.
         let up_next = if self.island.tab == Tab::Media && now.own { now.up_next.len().min(3) } else { 0 };
         let lib_view = self.island.lib_open && self.island.tab == Tab::Media && !results;
-        let (full_w, full_h) = (460.0, if results || lib_view { 440.0 } else if up_next > 0 { 236.0 + 30.0 + up_next as f32 * 44.0 } else { 236.0 });
+        let claude_known = self.claude.lock().is_ok_and(|u| u.known);
+        let (full_w, full_h) = (
+            460.0,
+            if results || lib_view {
+                440.0
+            } else if up_next > 0 {
+                236.0 + 30.0 + up_next as f32 * 44.0
+            } else if self.island.tab == Tab::System && claude_known {
+                236.0 + 34.0
+            } else {
+                236.0
+            },
+        );
         let t = crate::motion::spring(ctx, Id::new("island_t"), if expanded { 1.0 } else { 0.0 }, crate::motion::DEFAULT).max(0.0);
         let ease = t.min(1.0);
         let w = collapsed_w + (full_w - collapsed_w) * t;
         let h = collapsed_h + (full_h - collapsed_h) * t;
+
+        // The window never moves or resizes (that flickered); the pill grows,
+        // hides and shows inside it.
+        let (cx, cy) = {
+            let (cx, cy) = shell::cursor();
+            let ppp = ctx.pixels_per_point().max(0.5);
+            (cx / ppp, cy / ppp)
+        };
+        let win = Rect::from_min_size(Pos2::new(((sw - ISLAND_W) / 2.0).round(), 0.0), Vec2::new(ISLAND_W, ISLAND_H));
+        let pill = Rect::from_min_size(Pos2::new((sw - w) / 2.0, 6.0), Vec2::new(w, h));
+        // Resting on the top edge for a moment (a quick flick up to a
+        // browser tab does not count).
+        let on_edge = cy <= 2.0 && cx >= pill.left() - 80.0 && cx <= pill.right() + 80.0;
+        let since = if on_edge { *self.island.top_since.get_or_insert_with(Instant::now) } else { self.island.top_since = None; Instant::now() };
+        let at_top = on_edge && since.elapsed() > Duration::from_millis(250);
+        let over = pill.expand(6.0).contains(Pos2::new(cx, cy));
+        let file_drag = over && shell::left_button_down() && !self.island.armed;
+        self.island.armed = at_top || self.island.expanded || (self.island.armed && over);
+        // Show for what is live now (music playing, a running timer, an
+        // event); otherwise stay out of the way until the top edge is touched.
+        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0;
+        let show = live || self.island.armed || file_drag;
+        let vis = crate::motion::spring(ctx, Id::new("island_vis"), if show { 1.0 } else { 0.0 }, crate::motion::DEFAULT).clamp(-0.1, 1.1);
+        let lift = ((1.0 - vis) * (h + 14.0)).round();
+        // Over the pill without touching the top edge: it fades so the tab
+        // under it shows, and clicks go to the tab.
+        let interactive = over && (self.island.armed || file_drag || heads.is_some());
+        let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if over && !interactive && !expanded { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
+        if cy < win.bottom() + 40.0 && cx >= win.left() - 80.0 && cx <= win.right() + 80.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        let passthrough = !interactive;
+        let pass_changed = passthrough != self.island.passthrough;
+        self.island.passthrough = passthrough;
+        let local = pill.translate(Vec2::new(-win.left(), -lift));
 
         let mut send: Vec<Cmd> = Vec::new();
         let mut hovered = false;
@@ -990,14 +1051,15 @@ impl App {
             .with_taskbar(false)
             .with_resizable(false)
             .with_drag_and_drop(true)
-            .with_inner_size([w, h])
-            .with_position([(sw - w) / 2.0, 6.0]);
+            .with_inner_size(win.size())
+            .with_position(win.min);
         let covers = &mut self.covers;
         let island = &mut self.island;
         let peak = self.live.peak();
         let mut icon_loader = self.icon_loader.take();
         let search = self.media.search.lock().map(|s| s.clone()).unwrap_or_default();
         let lib = if island.lib_open { self.library.snapshot() } else { Default::default() };
+        let claude = self.claude.lock().map(|u| *u).unwrap_or_default();
         let mut lib_send: Vec<crate::library::Cmd> = Vec::new();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-island"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
@@ -1005,7 +1067,10 @@ impl App {
             let ctx = &ctx;
             // Focus lives in this viewport's memory, not the dock's.
             island.typing = ctx.memory(|m| m.focused().is_some());
-            place(ctx, "island", Pos2::new((sw - w) / 2.0, 6.0), Some(Vec2::new(w, h)));
+            place(ctx, "island", win.min, Some(win.size()));
+            if pass_changed {
+                ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(passthrough));
+            }
             if covers.0 != now.cover_id {
                 covers.1 = now
                     .cover
@@ -1020,7 +1085,12 @@ impl App {
             dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
             dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let r = ui.max_rect();
+                if vis <= 0.01 && !show {
+                    return;
+                }
+                ui.set_opacity(1.0 - 0.8 * ghost);
+                let r = local;
+                ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(ISLAND_W, ISLAND_H)));
                 let radius = (collapsed_h / 2.0 + (32.0 - collapsed_h / 2.0) * ease) as u8;
                 ui.painter().rect_filled(r, CornerRadius::same(radius), Color32::BLACK);
                 let bg = ui.interact(r, Id::new("island_bg"), Sense::click());
@@ -1062,7 +1132,7 @@ impl App {
                         Tab::Calendar => isl::calendar(ui, &p, content, &mut island.cal_offset),
                         Tab::Weather => isl::weather(ui, &p, content, weather.as_ref()),
                         Tab::Timer => isl::timer(ui, &p, content, &mut island.timer),
-                        Tab::System => isl::system(ui, &p, content, &stats, sys.battery.map(|b| (b, sys.charging))),
+                        Tab::System => isl::system(ui, &p, content, &stats, sys.battery.map(|b| (b, sys.charging)), &claude),
                         Tab::Tray => {
                             let mut get = |c: &egui::Context, path: &PathBuf| icon_loader.as_mut().and_then(|l| l.get(c, path));
                             (open_file, remove_file, clear_tray) = isl::tray(ui, &p, content, &island.tray, &mut get, dragging);
@@ -1194,7 +1264,7 @@ impl App {
             let (cx, cy) = shell::cursor();
             let ppp = ctx.pixels_per_point().max(0.5);
             let (cx, cy) = (cx / ppp, cy / ppp);
-            hovered = cx >= (sw - w) / 2.0 - 4.0 && cx <= (sw + w) / 2.0 + 4.0 && cy <= 6.0 + h + 6.0;
+            hovered = interactive && cx >= (sw - w) / 2.0 - 4.0 && cx <= (sw + w) / 2.0 + 4.0 && cy <= 6.0 + h + 6.0;
         }
         if dragging && !self.island.expanded {
             self.island.expanded = true;
@@ -1726,7 +1796,9 @@ impl App {
         let mut open_style = false;
         // Entrance: rise and grow on the expressive spring.
         let enter = crate::motion::spring(ctx, Id::new("launcher-enter"), 1.0, crate::motion::DEFAULT);
-        let y = (sh - h) / 2.0 - 40.0 + (1.0 - enter) * 40.0;
+        // Fixed window; the card rises inside it.
+        let y = (sh - h) / 2.0 - 40.0;
+        let rise = ((1.0 - enter) * 40.0).round();
         let builder = ViewportBuilder::default()
             .with_title("Monet launcher")
             .with_decorations(false)
@@ -1864,7 +1936,7 @@ impl App {
                 }
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let r = ui.max_rect().shrink(8.0);
+                let r = ui.max_rect().shrink(8.0).translate(Vec2::new(0.0, rise));
                 for k in 1..=3 {
                     ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(40 + k * 2), Color32::from_black_alpha(14));
                 }
@@ -2178,7 +2250,10 @@ impl App {
         let (sw, sh) = screen(ctx);
         let (w, h) = (440.0, sh - 24.0);
         let ease = 1.0 - (1.0 - shade).powi(3);
-        let x = sw - w - 8.0 + (1.0 - ease) * (w + 24.0);
+        // The window stays put, reaching the screen edge; the sheet slides
+        // inside it. Moving the window every frame showed stale frames.
+        let x = sw - w - 8.0;
+        let slide = (1.0 - ease) * (w + 16.0);
         let snapshot = self.notes.state.lock().map(|s| s.clone()).unwrap_or_default();
         let now = self.media.now.lock().map(|n| n.clone()).unwrap_or_default();
         let mut close = false;
@@ -2193,7 +2268,7 @@ impl App {
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
-            .with_inner_size([w, h])
+            .with_inner_size([w + 8.0, h])
             .with_position([x, 12.0]);
         let opened_at = self.panel_opened_at;
         let panel_open = self.panel_open;
@@ -2227,11 +2302,12 @@ impl App {
         let mut mix_mute: Option<usize> = None;
         let mut shade_action: Option<&'static str> = None;
         let awake = self.awake;
+        let claude = self.claude.lock().map(|u| *u).unwrap_or_default();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-panel"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet notifications");
             let ctx = &ctx;
-            place(ctx, "shade", Pos2::new(x, 12.0), None);
+            place(ctx, "shade", Pos2::new(x, 12.0), Some(Vec2::new(w + 8.0, h)));
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
@@ -2246,7 +2322,7 @@ impl App {
                 shell::force_foreground("Monet notifications");
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let r = ui.max_rect().shrink(6.0);
+                let r = Rect::from_min_size(ui.max_rect().min + Vec2::new(slide.round(), 0.0), Vec2::new(w, ui.max_rect().height())).shrink(6.0);
                 for k in 1..=3 {
                     ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(36 + k * 2), Color32::from_black_alpha(12));
                 }
@@ -2294,6 +2370,11 @@ impl App {
                     if now.active {
                         ui.add_space(12.0);
                         crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
+                    }
+                    if claude.known {
+                        ui.add_space(16.0);
+                        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                        crate::island::claude_row(ui, &p, row.shrink2(Vec2::new(4.0, 0.0)), &claude, p.on_surface, p.on_variant, p.container_high);
                     }
                     ui.add_space(20.0);
                     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());

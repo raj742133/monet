@@ -412,11 +412,13 @@ pub fn weather_icon(painter: &egui::Painter, c: Pos2, s: f32, code: u32, p: &Pal
             draw_cloud(c + Vec2::new(s * 0.1, s * 0.1), s * 0.8, cloud);
         }
         119 | 122 => draw_cloud(c, s, cloud),
+        // Haze/fog: a pale cloud over two short mist strokes (three even
+        // bars read as a menu icon).
         143 | 248 | 260 => {
-            for k in 0..3 {
-                let y = c.y - s * 0.3 + k as f32 * s * 0.3;
-                painter.line_segment([Pos2::new(c.x - s * 0.6, y), Pos2::new(c.x + s * 0.6, y)], Stroke::new(s * 0.12, cloud));
-            }
+            draw_cloud(c + Vec2::new(0.0, -s * 0.22), s * 0.9, Color32::from_gray(200));
+            let mist = Color32::from_gray(150);
+            painter.line_segment([Pos2::new(c.x - s * 0.55, c.y + s * 0.5), Pos2::new(c.x + s * 0.25, c.y + s * 0.5)], Stroke::new(s * 0.1, mist));
+            painter.line_segment([Pos2::new(c.x - s * 0.2, c.y + s * 0.75), Pos2::new(c.x + s * 0.55, c.y + s * 0.75)], Stroke::new(s * 0.1, mist));
         }
         200 | 386 | 389 | 392 | 395 => {
             draw_cloud(c + Vec2::new(0.0, -s * 0.2), s, Color32::from_gray(170));
@@ -507,7 +509,7 @@ pub fn timer(ui: &mut egui::Ui, p: &Palette, r: Rect, timer: &mut Option<Timer>)
 }
 
 /// System page: rings for CPU, memory, disk and battery.
-pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Option<(u8, bool)>) {
+pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Option<(u8, bool)>, claude: &crate::claude::Usage) {
     let ctx = ui.ctx().clone();
     let mut items: Vec<(&str, f32, String, String)> = vec![
         ("CPU", s.cpu, format!("{}%", (s.cpu * 100.0).round()), String::new()),
@@ -528,7 +530,11 @@ pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Optio
         ui.painter().text(Pos2::new(c.x, r.top() + 112.0), Align2::CENTER_CENTER, *label, medium(12.5), WHITE);
         ui.painter().text(Pos2::new(c.x, r.top() + 130.0), Align2::CENTER_CENTER, small, text(11.0), if warn { col } else { GREY });
     }
-    ui.painter().text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, format!("Up {:.0} h {:02.0} min", s.uptime_h.floor(), s.uptime_h.fract() * 60.0), text(11.0), GREY);
+    if claude.known {
+        claude_row(ui, p, Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 30.0), r.max), claude, WHITE, GREY, Color32::from_gray(40));
+    } else {
+        ui.painter().text(Pos2::new(r.center().x, r.bottom() - 4.0), Align2::CENTER_BOTTOM, format!("Up {:.0} h {:02.0} min", s.uptime_h.floor(), s.uptime_h.fract() * 60.0), text(11.0), GREY);
+    }
     ctx.request_repaint_after(Duration::from_millis(1000));
 }
 
@@ -775,4 +781,31 @@ fn library(ui: &mut egui::Ui, p: &Palette, area: Rect, tab: &mut u8, st: &crate:
             });
         }
     }
+}
+
+/// Claude usage: this 5-hour window (bar against the week's busiest
+/// window), when it resets, today and the week.
+pub fn claude_row(ui: &mut egui::Ui, p: &Palette, r: Rect, u: &crate::claude::Usage, ink: Color32, sub_ink: Color32, track: Color32) {
+    use crate::claude::tokens;
+    let accent = Color32::from_rgb(0xD9, 0x77, 0x57); // Claude's clay orange
+    let y = r.top() + 8.0;
+    ui.painter().text(Pos2::new(r.left() + 2.0, y), Align2::LEFT_CENTER, "\u{2733}", text(13.0), accent);
+    ui.painter().text(Pos2::new(r.left() + 20.0, y), Align2::LEFT_CENTER, "Claude", medium(12.5), ink);
+    let (now, sub) = match u.block_left {
+        Some(left) => (
+            format!("{} this session", tokens(u.block_tokens)),
+            format!("resets in {}  \u{00B7}  today {}  \u{00B7}  week {}", if left >= 3600 { format!("{} h {:02} min", left / 3600, left % 3600 / 60) } else { format!("{} min", left / 60 + 1) }, tokens(u.today_tokens), tokens(u.week_tokens)),
+        ),
+        None => ("Idle".to_string(), format!("today {}  \u{00B7}  week {}", tokens(u.today_tokens), tokens(u.week_tokens))),
+    };
+    ui.painter().text(Pos2::new(r.left() + 76.0, y), Align2::LEFT_CENTER, now, text(12.0), ink);
+    ui.painter().text(Pos2::new(r.right(), y), Align2::RIGHT_CENTER, sub, text(11.0), sub_ink);
+    let bar = Rect::from_min_size(Pos2::new(r.left(), r.top() + 20.0), Vec2::new(r.width(), 5.0));
+    ui.painter().rect_filled(bar, CornerRadius::same(3), track);
+    let share = spring(ui.ctx(), Id::new("claude-share"), u.block_share(), motion::DEFAULT).clamp(0.0, 1.0);
+    if share > 0.0 {
+        ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new((bar.width() * share).max(5.0), 5.0)), CornerRadius::same(3), mix(accent, p.primary, 0.2));
+    }
+    let resp = ui.interact(r, Id::new("claude-row"), Sense::hover());
+    resp.on_hover_text("Tokens Claude Code used (input, output and cache writes), read from its local logs. The bar compares this 5-hour session with your busiest one this week; Anthropic's plan limits are not public.");
 }

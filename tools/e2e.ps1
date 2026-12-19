@@ -1,4 +1,4 @@
-# End-to-end check of a running Monet: taskbar, Win key, shortcuts, dock auto-hide,
+﻿# End-to-end check of a running Monet: taskbar, Win key, shortcuts, dock auto-hide,
 # heads-up notifications. Prints PASS/FAIL lines and leaves snapshots in snaps\.
 # Usage: powershell -File tools\e2e.ps1   (Monet must be running)
 Set-Location "$PSScriptRoot\.."
@@ -99,16 +99,20 @@ Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("reveal
 $cov = Covered; $top = ([E]::Rect($dock))[1]
 Check "dock returns to covered state" (($top -ge $screenH - 2) -eq $cov) "covered=$cov top=$top"
 
-# 6. A new notification pops up in the island.
+# 6. A new notification pops up in the island (the window is fixed; the
+# pill appears inside it, so compare what is on screen there).
+Add-Type -AssemblyName System.Drawing
+function Snap() { $b = New-Object System.Drawing.Bitmap 400, 80; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(760, 0, 0, 0, $b.Size); $g.Dispose(); $b }
+function Dark($b) { $n = 0; for ($x = 0; $x -lt 400; $x += 4) { for ($y = 0; $y -lt 80; $y += 4) { $c = $b.GetPixel($x, $y); if ($c.R + $c.G + $c.B -lt 15) { $n++ } } }; $n }
+$before = Dark (Snap)
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
 $t = $xml.GetElementsByTagName("text"); $t.Item(0).AppendChild($xml.CreateTextNode("Monet test")) | Out-Null; $t.Item(1).AppendChild($xml.CreateTextNode("Heads-up notification check")) | Out-Null
 $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($xml))
-Start-Sleep 3
-$isl = ([E]::Titled("Monet island"))[0]
-$r = [E]::Rect($isl)
-Check "heads-up grows the island" (($r[3] - $r[1]) -gt 70) ("island " + ($r[2]-$r[0]) + "x" + ($r[3]-$r[1]))
+Start-Sleep 2
+$after = Dark (Snap)
+Check "heads-up shows the island" ($after -gt $before + 300) ("black pixels at the top: $before -> $after")
 powershell -File tools\snap.ps1 | Out-Null
 Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("headsup_" + $_.Name) }
 [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($app)
