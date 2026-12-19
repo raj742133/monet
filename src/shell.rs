@@ -290,6 +290,21 @@ pub fn clean_window(title: &str) {
         if pid != std::process::id() {
             return;
         }
+        // winit keeps WS_CAPTION on borderless windows and hides the frame
+        // through WM_NCCALCSIZE; Windows 11 still paints a 1 px line along the
+        // top of such windows. A plain popup has no frame to paint.
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_MAXIMIZEBOX,
+                WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            };
+            let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let frame = (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME).0;
+            if style & frame != 0 {
+                SetWindowLongPtrW(h, GWL_STYLE, ((style & !frame) | WS_POPUP.0) as isize);
+                let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+            }
+        }
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let map = done.get_or_insert_with(HashMap::new);
         // Windows can restore the frame after style changes: re-assert it
@@ -298,6 +313,20 @@ pub fn clean_window(title: &str) {
             return;
         }
         map.insert(title.to_owned(), (h.0 as isize, std::time::Instant::now()));
+        // winit shifts the client area down one pixel on borderless windows to
+        // keep a drop shadow, which leaves a 1 px line along the top. Answer
+        // WM_NCCALCSIZE ourselves: the client area is the whole window.
+        {
+            use windows::Win32::UI::{
+                Shell::SetWindowSubclass,
+                WindowsAndMessaging::{SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos},
+            };
+            let _ = SetWindowSubclass(h, Some(no_frame_proc), 0x4D4F, 0);
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
+        // No open/close fade: a fading launcher looked like a ghost window.
+        let on: u32 = 1;
+        let _ = DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED, (&on as *const u32).cast(), 4);
         // No non-client rendering at all: no frame, border or system shadow.
         let disabled: u32 = 1; // DWMNCRP_DISABLED
         let _ = DwmSetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY, (&disabled as *const u32).cast(), 4);
@@ -319,4 +348,22 @@ pub fn chime() {
     unsafe {
         let _ = MessageBeep(MB_ICONASTERISK);
     }
+}
+
+/// Subclass procedure for Monet's windows: no non-client area at all.
+unsafe extern "system" fn no_frame_proc(
+    h: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::{Foundation::LRESULT, UI::{Shell::DefSubclassProc, WindowsAndMessaging::WM_NCCALCSIZE}};
+    if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        // Leaving the proposed rectangle as is makes the client area the window.
+        return LRESULT(0);
+    }
+    // SAFETY: forwards to the next procedure in the chain (winit's).
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }

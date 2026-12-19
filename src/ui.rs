@@ -453,6 +453,9 @@ impl App {
         }
         let linger = self.dock_linger.elapsed() < Duration::from_millis(700);
         self.dock_visible = match self.config_autohide.as_str() {
+            // The shade covers the right side down to the bottom: the dock
+            // would sit on top of it.
+            _ if self.panel_open => false,
             "never" => true,
             "always" => busy || linger,
             _ => !covered || busy || linger,
@@ -463,6 +466,11 @@ impl App {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-dock.log")) {
                 let _ = writeln!(f, "{:?} shown={shown:.2} visible={} covered={covered} over={over} edge={at_edge} cursor=({cx:.0},{cy:.0}) hook_calls={} ticks={}", Instant::now(), self.dock_visible, crate::hook::CALLS.load(std::sync::atomic::Ordering::Relaxed), crate::hook::TICKS.load(std::sync::atomic::Ordering::Relaxed));
             }
+        }
+        // Near the dock, follow the pointer every frame so the click-through
+        // region is current when a click lands.
+        if cy >= top - 140.0 && cx >= left - 80.0 && cx <= right + 80.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         // Clicks fall through the dock window except on the bar itself.
         let passthrough = !(over || popup);
@@ -621,6 +629,7 @@ impl App {
             return;
         }
         self.panel_open = !self.panel_open;
+        debug_log(&format!("toggle_panel -> {}", self.panel_open));
         self.panel_opened_at = Instant::now();
         self.panel_focused = false;
         if self.panel_open {
@@ -661,6 +670,11 @@ impl App {
 
     fn island(&mut self, ctx: &egui::Context) {
         use crate::island::{self as isl, Tab};
+        // The launcher and the shade take over; the island steps back.
+        if (self.launcher.open || self.panel_open) && self.island.expanded {
+            self.island.expanded = false;
+            self.island.results_open = false;
+        }
         let p = self.pal();
         let (sw, _) = screen(ctx);
         let now = self.media.now.lock().map(|n| n.clone()).unwrap_or_default();
@@ -877,6 +891,14 @@ impl App {
             });
         });
         self.icon_loader = icon_loader;
+        // egui keeps the last pointer position after the pointer leaves a
+        // window, so judge hover by the real cursor.
+        {
+            let (cx, cy) = shell::cursor();
+            let ppp = ctx.pixels_per_point().max(0.5);
+            let (cx, cy) = (cx / ppp, cy / ppp);
+            hovered = cx >= (sw - w) / 2.0 - 4.0 && cx <= (sw + w) / 2.0 + 4.0 && cy <= 6.0 + h + 6.0;
+        }
         if dragging && !self.island.expanded {
             self.island.expanded = true;
             self.island.tab = Tab::Tray;
@@ -1215,6 +1237,7 @@ impl App {
             if focused_now {
                 panel_focused = true;
             } else if panel_focused && opened_at.elapsed() > Duration::from_millis(400) {
+                debug_log("shade lost focus -> close");
                 close = true;
             } else if panel_open && opened_at.elapsed() < Duration::from_millis(1200) {
                 shell::force_foreground("Monet notifications");
@@ -1291,13 +1314,23 @@ impl App {
                         ui.painter().text(e.center() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "\u{E7E7}", icon_font(30.0), p.on_variant.gamma_multiply(0.6));
                         ui.painter().text(e.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "You're all caught up", FontId::proportional(14.0), p.on_variant);
                     }
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let list_top = ui.cursor().min.y;
+                    let list_x = (ui.max_rect().left() - 4.0, ui.max_rect().right() + 4.0);
+                    let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for (g, (app, items)) in groups.iter().enumerate() {
                             notification_group(ui, ctx, &p, app, items, icons[g].as_ref(), &mut dismiss, &mut open_app);
                             ui.add_space(12.0);
                         }
                     });
+                    // Cards scrolled under the header fade out instead of being cut.
+                    if scrolled.state.offset().y > 1.0 {
+                        for k in 0..10 {
+                            let y = list_top + k as f32 * 1.6;
+                            let a = 1.0 - k as f32 / 10.0;
+                            ui.painter().rect_filled(Rect::from_min_max(Pos2::new(list_x.0, y), Pos2::new(list_x.1, y + 1.6)), CornerRadius::ZERO, p.container_low.gamma_multiply(a));
+                        }
+                    }
                 });
             });
         });
@@ -1536,7 +1569,15 @@ fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {
     }
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.0), p.surface);
     let size = galley.size() + Vec2::new(20.0, 10.0);
-    let rect = Rect::from_center_size(Pos2::new(anchor.center().x, anchor.top() - 8.0 - size.y / 2.0 + (1.0 - t) * 4.0), size);
+    let mut rect = Rect::from_center_size(Pos2::new(anchor.center().x, anchor.top() - 8.0 - size.y / 2.0 + (1.0 - t) * 4.0), size);
+    // Keep it inside the window: the dock window ends at the bar's edges.
+    let bounds = ui.ctx().content_rect().shrink(4.0);
+    if rect.right() > bounds.right() {
+        rect = rect.translate(Vec2::new(bounds.right() - rect.right(), 0.0));
+    }
+    if rect.left() < bounds.left() {
+        rect = rect.translate(Vec2::new(bounds.left() - rect.left(), 0.0));
+    }
     let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Tooltip, Id::new("dock_tips")));
     painter.rect_filled(rect, CornerRadius::same(8), p.on_surface.gamma_multiply(0.92 * t));
     painter.galley(rect.center() - galley.size() / 2.0, galley, p.surface.gamma_multiply(t));

@@ -140,8 +140,14 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
     let mut brightness = brightness::read();
     let mut airplane_restore: Vec<RadioKind> = Vec::new();
     let mut ticks = 0u32;
+    // Commands taken off the channel while coalescing brightness, kept in order.
+    let mut pending: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        let next = match pending.pop_front() {
+            Some(c) => Ok(c),
+            None => rx.recv_timeout(Duration::from_millis(500)),
+        };
+        match next {
             Ok(Cmd::ToggleWifi) => toggle(&radios, RadioKind::WiFi),
             Ok(Cmd::ToggleBluetooth) => toggle(&radios, RadioKind::Bluetooth),
             Ok(Cmd::ToggleAirplane) => {
@@ -174,8 +180,12 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
             Ok(Cmd::ToggleMic) => toggle_mute(mic.as_ref()),
             Ok(Cmd::Brightness(mut b)) => {
                 // While dragging, only the latest value matters.
-                while let Ok(Cmd::Brightness(next)) = rx.try_recv() {
-                    b = next;
+                // Anything else that arrived meanwhile still runs, in order.
+                while let Ok(c) = rx.try_recv() {
+                    match c {
+                        Cmd::Brightness(next) => b = next,
+                        other => pending.push_back(other),
+                    }
                 }
                 brightness::set(b);
                 brightness = Some(b.clamp(0.0, 1.0));

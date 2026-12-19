@@ -147,6 +147,9 @@ pub fn apply(ctx: &egui::Context, p: &Palette, dark: bool) {
     v.widgets.hovered.bg_fill = p.primary_container;
     v.widgets.active.bg_fill = p.primary_container;
     v.selection.bg_fill = p.primary;
+    // egui frames windows and panels with a stroke; Monet draws its own edges.
+    v.window_stroke = egui::Stroke::NONE;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
     ctx.set_visuals(v);
 }
 

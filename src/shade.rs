@@ -85,17 +85,29 @@ pub fn slider(ui: &mut egui::Ui, p: &Palette, id: Id, value: f32, glyph: &str, l
     let x = rect.left() + min_fill + (rect.width() - min_fill - gap - handle_w / 2.0) * shown;
     let big = 20.0;
     let small = 4.0;
-    let active = Rect::from_min_max(rect.min, Pos2::new(x - gap - handle_w / 2.0, rect.bottom()));
+    // At the top end the active part fills the track.
+    let full = ((shown - 0.96) / 0.04).clamp(0.0, 1.0);
+    let active = Rect::from_min_max(rect.min, Pos2::new(x - gap - handle_w / 2.0 + (rect.right() - (x - gap - handle_w / 2.0)) * full, rect.bottom()));
     let inactive = Rect::from_min_max(Pos2::new(x + gap + handle_w / 2.0, rect.top() + 4.0), Pos2::new(rect.right(), rect.bottom() - 4.0));
     let painter = ui.painter();
     if inactive.width() > 1.0 {
         painter.rect_filled(inactive, CornerRadius { nw: small as u8, sw: small as u8, ne: big as u8, se: big as u8 }, p.secondary_container);
     }
-    painter.rect_filled(active, CornerRadius { nw: big as u8, sw: big as u8, ne: small as u8, se: small as u8 }, p.primary);
+    let end = (small + (big - small) * full) as u8;
+    painter.rect_filled(active, CornerRadius { nw: big as u8, sw: big as u8, ne: end, se: end }, p.primary);
     let grab = resp.dragged() || resp.is_pointer_button_down_on();
     let hw = spring(&ctx, id.with("grab"), if grab { 2.0 } else { 4.0 }, motion::FAST);
-    painter.rect_filled(Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(hw, h + 4.0)), radius(2.0), p.primary);
+    // At either end the handle would float on its own as a stray line:
+    // show it only with track on both sides, or while dragging.
+    let ends = (shown.min(1.0 - shown) * 25.0).clamp(0.0, 1.0);
+    let handle = spring(&ctx, id.with("handle"), if grab { 1.0 } else { ends }, motion::EFFECTS);
+    if handle > 0.02 {
+        painter.rect_filled(Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(hw, (h + 4.0) * handle)), radius(2.0), p.primary.gamma_multiply(handle));
+    }
     painter.text(rect.left_center() + Vec2::new(24.0, 0.0), Align2::CENTER_CENTER, glyph, icon(20.0), p.on_primary);
+    // While dragging, the label shows where the handle is, not the old value.
+    let live = format!("{}%", (shown * 100.0).round() as i32);
+    let label = if grab { live.as_str() } else { label };
     if inactive.width() > 60.0 {
         painter.text(inactive.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, label, medium(13.0), p.on_secondary_container);
     } else if active.width() > 120.0 {
