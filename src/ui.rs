@@ -84,6 +84,7 @@ pub struct App {
     hud: Option<(u8, f32, Instant)>,
     last_sys: Option<(f32, bool, Option<f32>, bool)>,
     usage: HashMap<String, u32>,
+    clips: crate::clipboard::History,
     power_open: bool,
     settings_open: bool,
     power_armed: Option<shell::Power>,
@@ -101,6 +102,7 @@ struct Launcher {
     items: Vec<crate::launcher::AppItem>,
     scanned: bool,
     recent: Vec<(String, PathBuf, std::time::SystemTime)>,
+    mode: crate::launcher::Mode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,6 +197,7 @@ impl App {
             hud: None,
             last_sys: None,
             usage: load_usage(),
+            clips: crate::clipboard::History::start(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
             settings_open: std::env::var_os("MONET_SETTINGS").is_some(),
             power_armed: None,
@@ -977,6 +980,7 @@ impl App {
         self.launcher.was_focused = false;
         self.launcher.query.clear();
         self.launcher.selected = 0;
+        self.launcher.mode = crate::launcher::Mode::All;
         self.panel_open = false;
     }
 
@@ -990,6 +994,7 @@ impl App {
         let mut pin: Option<PathBuf> = None;
         let mut close = false;
         let mut power = false;
+        let mut open_style = false;
         // Entrance: rise and grow on the expressive spring.
         let enter = crate::motion::spring(ctx, Id::new("launcher-enter"), 1.0, crate::motion::DEFAULT);
         let y = (sh - h) / 2.0 - 40.0 + (1.0 - enter) * 40.0;
@@ -1009,6 +1014,9 @@ impl App {
         let mut selected = self.launcher.selected;
         let mut was_focused = self.launcher.was_focused;
         let mut icon_loader = self.icon_loader.take();
+        let mut mode = self.launcher.mode;
+        let wins: Vec<(isize, String, String, PathBuf)> = self.entries.iter().flat_map(|e| e.windows.iter().map(move |w| (w.hwnd, w.title.clone(), e.name.clone(), e.exe.clone()))).collect();
+        let clips: Vec<(String, String)> = self.clips.items().into_iter().map(|c| (c.text, ago(c.at.elapsed()))).collect();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-launcher"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet launcher");
@@ -1024,9 +1032,20 @@ impl App {
             } else if was_focused && !egui::Popup::is_any_open(&ctx) {
                 close = true;
             }
+            // Tab moves between the views (All, Windows, Clipboard).
+            let tabs = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+            let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
+            if tabs || back {
+                let modes = crate::launcher::MODES;
+                let at = modes.iter().position(|m| m.0 == mode).unwrap_or(0);
+                mode = modes[if back { (at + modes.len() - 1) % modes.len() } else { (at + 1) % modes.len() }].0;
+                selected = 0;
+            }
+            let list_mode = mode != crate::launcher::Mode::All;
             // With no query: frequent apps first, then everything A-Z.
             let mut sections: Vec<(&str, Vec<crate::launcher::AppItem>)> = Vec::new();
-            if query.trim().is_empty() {
+            if list_mode {
+            } else if query.trim().is_empty() {
                 let mut freq: Vec<&crate::launcher::AppItem> = items.iter().filter(|i| usage.get(&i.path.to_string_lossy().to_string()).copied().unwrap_or(0) > 0).collect();
                 freq.sort_by_key(|i| std::cmp::Reverse(usage.get(&i.path.to_string_lossy().to_string()).copied().unwrap_or(0)));
                 freq.truncate(6);
@@ -1041,24 +1060,35 @@ impl App {
                 sections.push(("Results", crate::launcher::filter(&items, &query).into_iter().cloned().collect()));
             }
             sections.retain(|s| !s.1.is_empty());
-            let extras = crate::launcher::extras(&query, &recent);
+            let extras = crate::launcher::suggestions(&query, mode, &crate::launcher::Sources { recent: &recent, windows: &wins, clips: &clips });
             let flat: Vec<&crate::launcher::AppItem> = sections.iter().flat_map(|s| s.1.iter()).collect();
             let cols = 6usize;
             let count = flat.len();
             let key = |k| ctx.input(|i| i.key_pressed(k));
-            if key(egui::Key::ArrowRight) {
+            if list_mode {
+                // A plain list: up and down, Enter runs the row.
+                if key(egui::Key::ArrowDown) {
+                    selected = (selected + 1).min(extras.len().saturating_sub(1));
+                }
+                if key(egui::Key::ArrowUp) {
+                    selected = selected.saturating_sub(1);
+                }
+                if key(egui::Key::Enter) {
+                    extra_run = extras.get(selected).cloned();
+                }
+            } else if key(egui::Key::ArrowRight) {
                 selected = (selected + 1).min(count.saturating_sub(1));
             }
             if key(egui::Key::ArrowLeft) {
                 selected = selected.saturating_sub(1);
             }
-            if key(egui::Key::ArrowDown) {
+            if !list_mode && key(egui::Key::ArrowDown) {
                 selected = (selected + cols).min(count.saturating_sub(1));
             }
-            if key(egui::Key::ArrowUp) {
+            if !list_mode && key(egui::Key::ArrowUp) {
                 selected = selected.saturating_sub(cols);
             }
-            if key(egui::Key::Enter) {
+            if !list_mode && key(egui::Key::Enter) {
                 // A sum wins over apps; with no app left, the first suggestion runs.
                 match (extras.first(), flat.get(selected)) {
                     (Some(e @ crate::launcher::Extra::Calc(..)), _) => extra_run = Some(e.clone()),
@@ -1080,7 +1110,11 @@ impl App {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(field.min + Vec2::new(54.0, 0.0), field.max - Vec2::new(70.0, 0.0))));
                 let edit = child.add_sized(
                     Vec2::new(field.width() - 124.0, field.height()),
-                    egui::TextEdit::singleline(&mut query).hint_text("Search apps").frame(egui::Frame::NONE).font(crate::shade::text(18.0)).vertical_align(egui::Align::Center),
+                    egui::TextEdit::singleline(&mut query).hint_text(match mode {
+                        crate::launcher::Mode::All => "Search apps, files, settings, or type a sum",
+                        crate::launcher::Mode::Windows => "Search open windows",
+                        crate::launcher::Mode::Clipboard => "Search what you copied",
+                    }).frame(egui::Frame::NONE).font(crate::shade::text(18.0)).vertical_align(egui::Align::Center),
                 );
                 edit.request_focus();
                 if edit.changed() {
@@ -1089,14 +1123,39 @@ impl App {
                 if crate::shade::icon_button(ui, field.right_center() - Vec2::new(32.0, 0.0), 44.0, "\u{E7E8}", p.primary_container, p.on_primary_container, Id::new("launcher-power")).on_hover_text("Power").clicked() {
                     power = true;
                 }
-                let grid = Rect::from_min_max(Pos2::new(r.left() + 20.0, field.bottom() + 14.0), Pos2::new(r.right() - 20.0, r.bottom() - 16.0));
+                // View chips: All, Windows, Clipboard (Tab cycles them).
+                let mut cx = field.left() + 4.0;
+                let chip_y = field.bottom() + 14.0;
+                for (m, label, glyph) in crate::launcher::MODES {
+                    let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::shade::medium(13.5), p.on_surface);
+                    let chip = Rect::from_min_size(Pos2::new(cx, chip_y), Vec2::new(galley.size().x + 56.0, 36.0));
+                    cx = chip.right() + 8.0;
+                    let id = Id::new(("launcher-mode", label));
+                    let resp = ui.interact(chip, id, Sense::click());
+                    let on = crate::motion::spring(&ctx, id.with("on"), if m == mode { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+                    let hover = if resp.hovered() { 0.06 } else { 0.0 };
+                    let fill = crate::shade::mix(crate::shade::mix(p.container_low, p.on_surface, hover), p.secondary_container, on);
+                    ui.painter().rect_filled(chip, CornerRadius::same((18.0 - 6.0 * on) as u8), fill);
+                    if on < 0.5 {
+                        ui.painter().rect_stroke(chip, CornerRadius::same(18), egui::Stroke::new(1.0, p.outline_variant), egui::StrokeKind::Inside);
+                    }
+                    let fg = crate::shade::mix(p.on_variant, p.on_secondary_container, on);
+                    ui.painter().text(Pos2::new(chip.left() + 24.0, chip.center().y), Align2::CENTER_CENTER, glyph.to_string(), icon_font(14.0), fg);
+                    ui.painter().text(Pos2::new(chip.left() + 42.0, chip.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(13.5), fg);
+                    if resp.clicked() {
+                        mode = m;
+                        selected = 0;
+                    }
+                }
+                ui.painter().text(Pos2::new(field.right() - 8.0, chip_y + 18.0), Align2::RIGHT_CENTER, "Tab to switch", crate::shade::text(12.0), p.on_variant.gamma_multiply(0.7));
+                let grid = Rect::from_min_max(Pos2::new(r.left() + 20.0, chip_y + 44.0), Pos2::new(r.right() - 20.0, r.bottom() - 16.0));
                 let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                 let cell = Vec2::new(grid.width() / cols as f32, 112.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut g, |ui| {
                     // A sum answers first; other suggestions follow the apps.
                     let (calc, rest): (Vec<_>, Vec<_>) = extras.iter().cloned().partition(|e| matches!(e, crate::launcher::Extra::Calc(..)));
                     if !calc.is_empty() {
-                        extra_rows(ui, &p, grid.width(), &calc, &mut extra_run, &query);
+                        extra_rows(ui, &p, grid.width(), &calc, &mut extra_run, &query, &mut icon_loader, None);
                     }
                     let mut index = 0usize;
                     for (title, list) in &sections {
@@ -1157,11 +1216,26 @@ impl App {
                         ui.add_space(6.0);
                     }
                     if !rest.is_empty() {
-                        extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query);
+                        extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query, &mut icon_loader, list_mode.then_some(selected));
                     }
                     if count == 0 && extras.is_empty() {
-                        ui.add_space(40.0);
-                        ui.vertical_centered(|ui| ui.label(egui::RichText::new("No apps found").color(p.on_variant).size(15.0)));
+                        let (glyph, title, sub) = match mode {
+                            crate::launcher::Mode::All => ("\u{E721}", "No apps found", ""),
+                            crate::launcher::Mode::Windows if query.is_empty() => ("\u{E737}", "No open windows", ""),
+                            crate::launcher::Mode::Windows => ("\u{E737}", "No window matches", ""),
+                            crate::launcher::Mode::Clipboard if query.is_empty() => ("\u{E77F}", "Nothing copied yet", "Text you copy shows up here. It stays in memory and is never saved."),
+                            crate::launcher::Mode::Clipboard => ("\u{E77F}", "Nothing matches", ""),
+                        };
+                        ui.add_space(60.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new(glyph).font(icon_font(34.0)).color(p.primary));
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(title).color(p.on_surface).size(16.0));
+                            if !sub.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(sub).color(p.on_variant).size(13.0));
+                            }
+                        });
                     }
                 });
             });
@@ -1171,7 +1245,7 @@ impl App {
             use crate::launcher::Extra;
             match e {
                 Extra::Calc(_, v) => {
-                    ctx.copy_text(v);
+                    crate::clipboard::set_text(&v);
                     ctx.data_mut(|d| d.insert_temp(Id::new("calc-copied"), Instant::now()));
                 }
                 Extra::Setting(_, uri, _) => {
@@ -1186,9 +1260,36 @@ impl App {
                     shell::open(&crate::launcher::web_url(&q));
                     close = true;
                 }
+                Extra::Window(hwnd, ..) => {
+                    close = true;
+                    apps::focus_window(hwnd);
+                }
+                Extra::Clip(text, _) => {
+                    // Back on the clipboard, ready to paste where you were.
+                    crate::clipboard::set_text(&text);
+                    close = true;
+                }
+                Extra::Command(_, cmd, _) => {
+                    use crate::launcher::Command as C;
+                    close = true;
+                    match cmd {
+                        C::Lock => shell::lock(),
+                        C::Power => power = true,
+                        C::DarkMode => self.system.send(crate::system::Cmd::ToggleDark),
+                        C::Dnd => self.system.send(crate::system::Cmd::ToggleDnd),
+                        C::EyeComfort => self.system.send(crate::system::Cmd::ToggleEyeComfort),
+                        C::Screenshot => shell::open("ms-screenclip:"),
+                        C::Style => open_style = true,
+                        C::ClearClipboard => {
+                            self.clips.clear();
+                            close = false;
+                        }
+                    }
+                }
             }
         }
         self.launcher.query = query;
+        self.launcher.mode = mode;
         self.launcher.selected = selected;
         self.launcher.was_focused = was_focused;
         self.icon_loader = icon_loader;
@@ -1203,6 +1304,13 @@ impl App {
         {
             self.pins.push(exe);
             self.save_pins();
+        }
+        if open_style {
+            self.panel_closed_at = Instant::now() - Duration::from_secs(10);
+            if !self.panel_open {
+                self.toggle_panel();
+            }
+            self.settings_open = true;
         }
         if power {
             close = true;
@@ -1604,7 +1712,8 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, rect: Rect, sys: &crate::system::
 /// A Material plain tooltip above the hovered dock item.
 /// The launcher's non-app answers: a calculator card, then rows for settings,
 /// recent files and web search.
-fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launcher::Extra], run: &mut Option<crate::launcher::Extra>, query: &str) {
+#[allow(clippy::too_many_arguments)]
+fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launcher::Extra], run: &mut Option<crate::launcher::Extra>, query: &str, loader: &mut Option<crate::icons::Icons>, selected: Option<usize>) {
     use crate::launcher::Extra;
     let ctx = ui.ctx().clone();
     let mut last_kind = "";
@@ -1635,6 +1744,9 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             continue;
         }
         let (kind, title, sub, glyph) = match e {
+            Extra::Window(_, t, app, _) => ("Open windows", t.clone(), app.clone(), '\u{E737}'),
+            Extra::Clip(t, age) => ("Clipboard", t.split_whitespace().collect::<Vec<_>>().join(" "), format!("Copied {age} \u{00B7} Enter to copy again"), '\u{E77F}'),
+            Extra::Command(t, _, g) => ("Commands", t.to_string(), "Monet".to_owned(), *g),
             Extra::Setting(t, _, g) => ("Settings", t.to_string(), "Windows Settings".to_owned(), *g),
             Extra::File(n, _) => ("Recent files", n.clone(), "Opened recently".to_owned(), if n.contains('.') { '\u{E8A5}' } else { '\u{E8B7}' }),
             Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
@@ -1649,19 +1761,48 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
         let row = rect.shrink2(Vec2::new(8.0, 3.0));
         let id = Id::new(("extra", k, query));
         let resp = ui.interact(row, id, Sense::click());
-        let hover = crate::motion::spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+        let picked = selected == Some(k);
+        if picked && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
+            ui.scroll_to_rect(row, None);
+        }
+        // The keyboard pick is the strong highlight; the pointer only hints.
+        let hover = crate::motion::spring(&ctx, id.with("h"), if picked { 1.0 } else if resp.hovered() { 0.45 } else { 0.0 }, crate::motion::EFFECTS);
         ui.painter().rect_filled(row, CornerRadius::same(18), crate::shade::mix(p.container, p.secondary_container, hover));
         let dot = Pos2::new(row.left() + 30.0, row.center().y);
-        ui.painter().circle_filled(dot, 18.0, p.secondary_container);
-        ui.painter().text(dot, Align2::CENTER_CENTER, glyph.to_string(), icon_font(16.0), p.on_secondary_container);
+        let icon = match e {
+            Extra::Window(_, _, _, exe) => loader.as_mut().and_then(|l| l.get(&ctx, exe)),
+            _ => None,
+        };
+        match icon {
+            Some(t) => crate::iconstyle::paint(ui.painter(), Rect::from_center_size(dot, Vec2::splat(36.0)), &t, p),
+            None => {
+                ui.painter().circle_filled(dot, 18.0, crate::shade::mix(p.secondary_container, p.on_secondary_container, 0.1 + 0.08 * hover));
+                ui.painter().text(dot, Align2::CENTER_CENTER, glyph.to_string(), icon_font(16.0), p.on_secondary_container);
+            }
+        }
         ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y - 9.0), Align2::LEFT_CENTER, clip(&title, 70), crate::shade::medium(14.5), p.on_surface);
         ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y + 11.0), Align2::LEFT_CENTER, sub, crate::shade::text(12.0), p.on_variant);
-        ui.painter().text(Pos2::new(row.right() - 22.0, row.center().y), Align2::CENTER_CENTER, "\u{E8A7}", icon_font(13.0), p.on_variant.gamma_multiply(0.5 + 0.5 * hover));
+        let end = match e {
+            Extra::Clip(..) => "\u{E8C8}",
+            Extra::Window(..) => "\u{E8A7}",
+            Extra::Command(..) => "\u{E768}",
+            _ => "\u{E8A7}",
+        };
+        ui.painter().text(Pos2::new(row.right() - 22.0, row.center().y), Align2::CENTER_CENTER, end, icon_font(13.0), p.on_variant.gamma_multiply(0.5 + 0.5 * hover));
         if resp.clicked() {
             *run = Some(e.clone());
         }
     }
     ui.add_space(6.0);
+}
+
+/// "now", "2 min ago", "1 h ago".
+fn ago(d: Duration) -> String {
+    match d.as_secs() {
+        0..60 => "just now".to_owned(),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s => format!("{} h ago", s / 3600),
+    }
 }
 
 fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {

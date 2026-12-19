@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod clipboard;
 mod hook;
 mod icons;
 mod iconstyle;

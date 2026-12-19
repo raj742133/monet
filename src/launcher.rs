@@ -82,6 +82,105 @@ pub enum Extra {
     File(String, PathBuf),
     /// Web search for the query.
     Web(String),
+    /// An open window: handle, title, app name, the app's exe (for its icon).
+    Window(isize, String, String, PathBuf),
+    /// Copied text from the clipboard history, and how long ago.
+    Clip(String, String),
+    /// A Monet command: title, what it does, Segoe glyph.
+    Command(&'static str, Command, char),
+}
+
+/// What the launcher can do besides opening things.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Lock,
+    Power,
+    DarkMode,
+    Dnd,
+    EyeComfort,
+    Screenshot,
+    Style,
+    ClearClipboard,
+}
+
+/// Launcher views, as filter chips under the search bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    All,
+    Windows,
+    Clipboard,
+}
+
+pub const MODES: [(Mode, &str, char); 3] = [(Mode::All, "All", '\u{E71D}'), (Mode::Windows, "Windows", '\u{E737}'), (Mode::Clipboard, "Clipboard", '\u{E77F}')];
+
+const COMMANDS: [(&str, &str, Command, char); 9] = [
+    ("lock screen", "Lock", Command::Lock, '\u{E72E}'),
+    ("shut down shutdown power off restart reboot sleep sign out log off", "Power options", Command::Power, '\u{E7E8}'),
+    ("dark mode light mode theme", "Switch dark mode", Command::DarkMode, '\u{E793}'),
+    ("do not disturb dnd silence quiet focus", "Do not disturb", Command::Dnd, '\u{E7ED}'),
+    ("eye comfort night light warm", "Eye comfort", Command::EyeComfort, '\u{E708}'),
+    ("screenshot snip screen capture", "Screenshot", Command::Screenshot, '\u{E722}'),
+    ("wallpaper style colour color theme icons monet", "Wallpaper & style", Command::Style, '\u{E790}'),
+    ("clear clipboard history", "Clear clipboard history", Command::ClearClipboard, '\u{E74D}'),
+    ("lock pc computer", "Lock", Command::Lock, '\u{E72E}'),
+];
+
+/// Data the launcher searches besides apps.
+pub struct Sources<'a> {
+    pub recent: &'a [(String, PathBuf, std::time::SystemTime)],
+    /// Handle, title, app name, exe.
+    pub windows: &'a [(isize, String, String, PathBuf)],
+    /// Text and age label, newest first.
+    pub clips: &'a [(String, String)],
+}
+
+/// Everything the launcher lists for a query in a view (apps aside).
+pub fn suggestions(query: &str, mode: Mode, src: &Sources) -> Vec<Extra> {
+    let q = query.trim().to_lowercase();
+    match mode {
+        Mode::Windows => src
+            .windows
+            .iter()
+            .filter(|w| q.is_empty() || w.1.to_lowercase().contains(&q) || w.2.to_lowercase().contains(&q))
+            .map(|w| Extra::Window(w.0, w.1.clone(), w.2.clone(), w.3.clone()))
+            .collect(),
+        Mode::Clipboard => src.clips.iter().filter(|c| q.is_empty() || c.0.to_lowercase().contains(&q)).map(|c| Extra::Clip(c.0.clone(), c.1.clone())).collect(),
+        Mode::All => {
+            if q.is_empty() {
+                return Vec::new();
+            }
+            let mut out = extras(query, src.recent);
+            if matches!(out.first(), Some(Extra::Calc(..))) {
+                return out;
+            }
+            // Open windows and commands go after the calculator, before settings.
+            let mut head: Vec<Extra> = src
+                .windows
+                .iter()
+                .filter(|w| w.1.to_lowercase().contains(&q) || w.2.to_lowercase().contains(&q))
+                .take(4)
+                .map(|w| Extra::Window(w.0, w.1.clone(), w.2.clone(), w.3.clone()))
+                .collect();
+            if q.chars().count() >= 2 {
+                let mut seen = Vec::new();
+                for (keys, title, cmd, glyph) in COMMANDS {
+                    let hit = title.to_lowercase().starts_with(&q) || keys.split(' ').any(|k| k.starts_with(&q)) || (q.len() >= 4 && keys.contains(q.as_str()));
+                    if hit && !seen.contains(&cmd) && seen.len() < 2 {
+                        seen.push(cmd);
+                        head.push(Extra::Command(title, cmd, glyph));
+                    }
+                }
+                let clips = src.clips.iter().filter(|c| q.chars().count() >= 3 && c.0.to_lowercase().contains(&q)).take(2);
+                let tail: Vec<Extra> = clips.map(|c| Extra::Clip(c.0.clone(), c.1.clone())).collect();
+                let web = out.pop();
+                out.extend(tail);
+                out.extend(web);
+            }
+            head.extend(out);
+            head
+        }
+    }
 }
 
 const SETTINGS: [(&str, &str, &str, char); 18] = [
@@ -279,6 +378,22 @@ mod tests {
         assert_eq!(calc("2+"), None);
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(web_url("rust egui & co"), "https://www.google.com/search?q=rust+egui+%26+co");
+    }
+
+    #[test]
+    fn views() {
+        let wins = vec![(1isize, "Inbox - Mail".to_owned(), "Outlook".to_owned(), PathBuf::from("o.exe"))];
+        let clips = vec![("hello world".to_owned(), "now".to_owned())];
+        let src = Sources { recent: &[], windows: &wins, clips: &clips };
+        assert!(matches!(suggestions("", Mode::Windows, &src)[0], Extra::Window(1, ..)));
+        assert!(matches!(suggestions("hello", Mode::Clipboard, &src)[0], Extra::Clip(..)));
+        assert!(suggestions("", Mode::All, &src).is_empty());
+        let all = suggestions("outl", Mode::All, &src);
+        assert!(matches!(all[0], Extra::Window(..)));
+        let lock = suggestions("lock", Mode::All, &src);
+        assert!(lock.iter().filter(|e| matches!(e, Extra::Command(_, Command::Lock, _))).count() == 1);
+        let hel = suggestions("hello", Mode::All, &src);
+        assert!(matches!(hel[hel.len() - 2], Extra::Clip(..)) && matches!(hel.last(), Some(Extra::Web(_))));
     }
 
     #[test]

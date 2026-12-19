@@ -137,7 +137,13 @@ fn exe_of(pid: u32) -> Option<PathBuf> {
 }
 
 fn display_name(exe: &Path) -> String {
-    exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // "chrome" reads better as "Chrome".
+    let mut c = stem.chars();
+    match c.next() {
+        Some(f) if stem.chars().all(|ch| !ch.is_uppercase()) => f.to_uppercase().chain(c).collect(),
+        _ => stem,
+    }
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
