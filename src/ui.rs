@@ -97,6 +97,15 @@ pub struct App {
     dl_now: Option<crate::downloads::Progress>,
     /// A download that just finished: name, file, when.
     dl_done: Option<(String, PathBuf, Instant)>,
+    /// Keep-awake tile.
+    awake: bool,
+    /// Screen overlay to open once the shade has slid away.
+    grab_pending: Option<(Grab, Instant)>,
+    grab: Option<Overlay>,
+    ocr_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    mixer_open: bool,
+    mix_apps: Vec<crate::mixer::App>,
+    mix_read: Instant,
     dock_passthrough: bool,
     panel_closed_at: Instant,
     corner_since: Option<Instant>,
@@ -125,6 +134,8 @@ struct Launcher {
     scanned: bool,
     recent: Vec<(String, PathBuf, std::time::SystemTime)>,
     mode: crate::launcher::Mode,
+    /// The window in front when the launcher opened (for snapping).
+    prev_fg: Option<isize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +144,24 @@ enum Alert {
     CapsOn,
     CapsOff,
     Copied,
+    Colour([u8; 3]),
+    TextCopied(u16),
+    NoText,
+    Awake(bool),
+}
+
+/// What the screen overlay does: pick a colour or read text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    Pick,
+    Text,
+}
+
+struct Overlay {
+    kind: Grab,
+    shot: crate::capture::Shot,
+    tex: Option<TextureHandle>,
+    opened: Instant,
 }
 
 struct Island {
@@ -221,6 +250,13 @@ impl App {
             stack_x: 0.0,
             dl_watch: crate::downloads::Watch::default(),
             gone_notes: Default::default(),
+            awake: false,
+            grab_pending: None,
+            grab: None,
+            ocr_rx: None,
+            mixer_open: false,
+            mix_apps: Vec::new(),
+            mix_read: Instant::now(),
             dl_polled: Instant::now(),
             dl_now: None,
             dl_done: None,
@@ -398,6 +434,7 @@ impl eframe::App for App {
         self.island(ctx);
         self.previews(ctx);
         self.stack(ctx);
+        self.grab_screen(ctx);
         if self.launcher.open {
             self.launcher(ctx);
         }
@@ -667,6 +704,18 @@ impl App {
                     if !entry.windows.is_empty() {
                         ui.separator();
                     }
+                    if let Some(w) = entry.windows.first() {
+                        ui.menu_button("Snap window", |ui| {
+                            use shell::Layout as L;
+                            for (label, l) in [("Left half", L::Left), ("Right half", L::Right), ("Maximise", L::Maximize), ("Centre", L::Center), ("Left third", L::LeftThird), ("Centre third", L::CenterThird), ("Right third", L::RightThird), ("Top-left quarter", L::TopLeft), ("Top-right quarter", L::TopRight), ("Bottom-left quarter", L::BottomLeft), ("Bottom-right quarter", L::BottomRight)] {
+                                if ui.button(label).clicked() {
+                                    shell::snap(w.hwnd, l);
+                                    apps::focus_window(w.hwnd);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
                     if ui.button("New window").clicked() {
                         shell::open(&entry.exe.to_string_lossy());
                         ui.close();
@@ -757,6 +806,7 @@ impl App {
             self.launcher.open = false;
             self.power_open = false;
             self.settings_open = false;
+            self.mixer_open = false;
         } else {
             self.panel_closed_at = Instant::now();
         }
@@ -988,14 +1038,23 @@ impl App {
                     let b = it.body.replace('\n', " ");
                     ui.painter().text(Pos2::new(x, r.top() + 45.0), Align2::LEFT_TOP, clip(&b, 44), crate::shade::text(11.0), Color32::from_gray(150));
                 } else if let Some(a) = alert {
-                    let (glyph, label, col) = match a {
-                        Alert::TimerDone => ("\u{E916}", "Focus session done", p.primary),
-                        Alert::CapsOn => ("\u{E765}", "Caps Lock on", Color32::WHITE),
-                        Alert::CapsOff => ("\u{E765}", "Caps Lock off", Color32::from_gray(150)),
-                        Alert::Copied => ("\u{E8C8}", "Copied to clipboard", Color32::WHITE),
+                    let (glyph, label, col): (&str, String, Color32) = match a {
+                        Alert::TimerDone => ("\u{E916}", "Focus session done".into(), p.primary),
+                        Alert::CapsOn => ("\u{E765}", "Caps Lock on".into(), Color32::WHITE),
+                        Alert::CapsOff => ("\u{E765}", "Caps Lock off".into(), Color32::from_gray(150)),
+                        Alert::Copied => ("\u{E8C8}", "Copied to clipboard".into(), Color32::WHITE),
+                        Alert::Colour(c) => ("", format!("{} copied", crate::capture::hex(c)), Color32::WHITE),
+                        Alert::TextCopied(n) => ("\u{E8E9}", if n == 1 { "Copied 1 line of text".into() } else { format!("Copied {n} lines of text") }, Color32::WHITE),
+                        Alert::NoText => ("\u{E8E9}", "No text found there".into(), Color32::from_gray(150)),
+                        Alert::Awake(on) => ("\u{E7F4}", if on { "Keep awake on".into() } else { "Keep awake off".into() }, if on { Color32::WHITE } else { Color32::from_gray(150) }),
                     };
                     let c = Pos2::new(r.left() + 26.0, r.center().y);
-                    ui.painter().circle_filled(c, 14.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });
+                    if let Alert::Colour(rgb) = a {
+                        ui.painter().circle_filled(c, 14.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        ui.painter().circle_stroke(c, 14.0, Stroke::new(1.5, Color32::from_gray(90)));
+                    } else {
+                        ui.painter().circle_filled(c, 14.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });
+                    }
                     ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(13.0), if a == Alert::TimerDone { p.on_primary } else { col });
                     ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(13.5), col);
                 } else if let Some((name, _, _)) = dl_done.as_ref() {
@@ -1145,6 +1204,7 @@ impl App {
             self.launcher.scanned = true;
         }
         self.launcher.recent = crate::launcher::recent_files();
+        self.launcher.prev_fg = shell::foreground_app();
         self.launcher.open = true;
         self.launcher.opened_at = Some(Instant::now());
         self.launcher.was_focused = false;
@@ -1155,6 +1215,197 @@ impl App {
     }
 
     /// The Downloads stack opened: a grid of the newest files above the dock.
+    /// The colour picker and "copy text" overlay: a frozen screenshot over
+    /// the whole screen with a loupe, or a region to drag.
+    fn grab_screen(&mut self, ctx: &egui::Context) {
+        // OCR results arrive from a worker thread.
+        if let Some(rx) = &self.ocr_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.ocr_rx = None;
+                    let text = r.unwrap_or_default();
+                    let text = text.trim();
+                    if text.is_empty() {
+                        self.island.alert = Some((Alert::NoText, Instant::now()));
+                    } else {
+                        crate::clipboard::set_text(text);
+                        self.island.alert = Some((Alert::TextCopied(text.lines().count().min(999) as u16), Instant::now()));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(60)),
+                Err(_) => self.ocr_rx = None,
+            }
+        }
+        if let Some((kind, t)) = self.grab_pending {
+            // Let the shade slide off the screen first.
+            if t.elapsed() < Duration::from_millis(380) {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            }
+            self.grab_pending = None;
+            if let Some(shot) = crate::capture::screen() {
+                self.grab = Some(Overlay { kind, shot, tex: None, opened: Instant::now() });
+            }
+        }
+        if self.grab.is_none() {
+            return;
+        }
+        // The overlay is drawn within the main window's frame: keep that
+        // ticking so the overlay sees every pointer move.
+        ctx.request_repaint();
+        let p = self.pal();
+        let ov = self.grab.as_mut().unwrap();
+        let ppp = ctx.pixels_per_point();
+        let size = Vec2::new(ov.shot.w as f32 / ppp, ov.shot.h as f32 / ppp);
+        if ov.tex.is_none() {
+            let img = egui::ColorImage::from_rgba_unmultiplied([ov.shot.w, ov.shot.h], &ov.shot.rgba);
+            ov.tex = Some(ctx.load_texture("monet-grab", img, egui::TextureOptions::NEAREST));
+        }
+        let tex = ov.tex.clone().unwrap();
+        let kind = ov.kind;
+        let opened = ov.opened;
+        let mut done = false;
+        let mut picked: Option<[u8; 3]> = None;
+        let mut region: Option<Rect> = None;
+        let shot = &ov.shot;
+        let builder = ViewportBuilder::default()
+            .with_title("Monet grab")
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size(size)
+            .with_position([0.0, 0.0]);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-grab"), builder, |vui, _| {
+            let vctx = vui.ctx().clone();
+            shell::clean_window("Monet grab");
+            if opened.elapsed() < Duration::from_millis(400) {
+                shell::force_foreground("Monet grab");
+                vctx.request_repaint();
+            }
+            let vppp = vctx.pixels_per_point();
+            if vctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested() || i.pointer.secondary_clicked()) {
+                done = true;
+            }
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(vui, |ui| {
+                let full = Rect::from_min_size(Pos2::ZERO, size);
+                ui.painter().image(tex.id(), full, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let resp = ui.interact(full, Id::new("grab-area"), Sense::click_and_drag());
+                vctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                let pointer = vctx.pointer_latest_pos();
+                let hint = match kind {
+                    Grab::Pick => "Click to copy a colour  \u{00B7}  Esc to cancel",
+                    Grab::Text => "Drag over text to copy it  \u{00B7}  Esc to cancel",
+                };
+                match kind {
+                    Grab::Pick => {
+                        if let Some(pos) = pointer {
+                            let (px, py) = ((pos.x * vppp) as i32, (pos.y * vppp) as i32);
+                            // A 13x13 pixel loupe beside the cursor.
+                            let cells = 13;
+                            let cell = 10.0;
+                            let side = cells as f32 * cell;
+                            let mut at = pos + Vec2::new(24.0, 24.0);
+                            if at.x + side > size.x - 8.0 {
+                                at.x = pos.x - 24.0 - side;
+                            }
+                            if at.y + side + 44.0 > size.y - 8.0 {
+                                at.y = pos.y - 24.0 - side - 44.0;
+                            }
+                            let lens = Rect::from_min_size(at, Vec2::splat(side));
+                            let painter = ui.painter();
+                            painter.rect_filled(lens.expand(5.0), CornerRadius::same(18), p.container_high);
+                            for j in 0..cells {
+                                for i in 0..cells {
+                                    let c = shot.pixel(px + i - cells / 2, py + j - cells / 2).unwrap_or([0, 0, 0]);
+                                    let r = Rect::from_min_size(at + Vec2::new(i as f32 * cell, j as f32 * cell), Vec2::splat(cell));
+                                    let round = CornerRadius {
+                                        nw: if i == 0 && j == 0 { 14 } else { 0 },
+                                        ne: if i == cells - 1 && j == 0 { 14 } else { 0 },
+                                        sw: if i == 0 && j == cells - 1 { 14 } else { 0 },
+                                        se: if i == cells - 1 && j == cells - 1 { 14 } else { 0 },
+                                    };
+                                    painter.rect_filled(r, round, Color32::from_rgb(c[0], c[1], c[2]));
+                                }
+                            }
+                            let mid = Rect::from_min_size(at + Vec2::splat((cells / 2) as f32 * cell), Vec2::splat(cell));
+                            painter.rect_stroke(mid.expand(1.0), CornerRadius::same(2), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+                            painter.rect_stroke(mid.expand(2.5), CornerRadius::same(3), Stroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
+                            let c = shot.pixel(px, py).unwrap_or([0, 0, 0]);
+                            let pill = Rect::from_min_size(Pos2::new(lens.left() - 5.0, lens.bottom() + 12.0), Vec2::new(side + 10.0, 34.0));
+                            painter.rect_filled(pill, CornerRadius::same(17), p.container_high);
+                            painter.circle_filled(Pos2::new(pill.left() + 18.0, pill.center().y), 9.0, Color32::from_rgb(c[0], c[1], c[2]));
+                            painter.circle_stroke(Pos2::new(pill.left() + 18.0, pill.center().y), 9.0, Stroke::new(1.0, p.outline));
+                            painter.text(Pos2::new(pill.left() + 34.0, pill.center().y), Align2::LEFT_CENTER, crate::capture::hex(c), crate::shade::medium(14.0), p.on_surface);
+                            if resp.clicked() {
+                                picked = Some(c);
+                                done = true;
+                            }
+                            vctx.request_repaint();
+                        }
+                    }
+                    Grab::Text => {
+                        // egui forgets the press origin on release: keep the
+                        // last selection to read on drag_stopped.
+                        let key = Id::new("grab-sel");
+                        let sel = match (resp.interact_pointer_pos().or(pointer), vctx.input(|i| i.pointer.press_origin())) {
+                            (Some(a), Some(b)) if resp.dragged() => {
+                                let r = Rect::from_two_pos(a, b);
+                                vctx.data_mut(|d| d.insert_temp(key, r));
+                                Some(r)
+                            }
+                            _ if resp.drag_stopped() => vctx.data_mut(|d| {
+                                let r = d.get_temp::<Rect>(key);
+                                d.remove::<Rect>(key);
+                                r
+                            }),
+                            _ => None,
+                        };
+                        let dim = Color32::from_black_alpha(140);
+                        ui.painter().rect_filled(full, CornerRadius::ZERO, dim);
+                        match sel {
+                            Some(r) => {
+                                let painter = ui.painter();
+                                // The selection shows the screen undimmed.
+                                let uv = Rect::from_min_max(Pos2::new(r.left() / size.x, r.top() / size.y), Pos2::new(r.right() / size.x, r.bottom() / size.y));
+                                painter.image(tex.id(), r, uv, Color32::WHITE);
+                                painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(2.0, p.primary), egui::StrokeKind::Outside);
+                                if resp.drag_stopped() {
+                                    region = Some(r);
+                                    done = true;
+                                }
+                            }
+                            None => {}
+                        }
+                        vctx.request_repaint();
+                    }
+                }
+                // The hint pill near the top.
+                let font = crate::shade::medium(13.5);
+                let w = ui.painter().layout_no_wrap(hint.into(), font.clone(), p.on_surface).size().x + 36.0;
+                let pill = Rect::from_center_size(Pos2::new(size.x / 2.0, 64.0), Vec2::new(w, 38.0));
+                ui.painter().rect_filled(pill, CornerRadius::same(19), p.container_high);
+                ui.painter().text(pill.center(), Align2::CENTER_CENTER, hint, font, p.on_surface);
+            });
+        });
+        if let Some(c) = picked {
+            crate::clipboard::set_text(&crate::capture::hex(c));
+            self.island.alert = Some((Alert::Colour(c), Instant::now()));
+        }
+        if let Some(r) = region {
+            let s = &self.grab.as_ref().unwrap().shot;
+            let crop = s.crop((r.left() * ppp).max(0.0) as usize, (r.top() * ppp).max(0.0) as usize, (r.right() * ppp) as usize, (r.bottom() * ppp) as usize);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::capture::ocr(&crop));
+            });
+            self.ocr_rx = Some(rx);
+        }
+        if done {
+            self.grab = None;
+        }
+    }
+
     fn stack(&mut self, ctx: &egui::Context) {
         let Some((opened, mut focused)) = self.stack_open else { return };
         if self.panel_open || self.launcher.open {
@@ -1773,6 +2024,12 @@ impl App {
                         C::EyeComfort => self.system.send(crate::system::Cmd::ToggleEyeComfort),
                         C::Screenshot => shell::open("ms-screenclip:"),
                         C::Style => open_style = true,
+                        C::Snap(l) => {
+                            if let Some(h) = self.launcher.prev_fg {
+                                shell::snap(h, l);
+                                apps::focus_window(h);
+                            }
+                        }
                         C::EditSnippets => {
                             if let Some(p) = crate::emoji::snippets::ensure_file() {
                                 let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
@@ -1870,6 +2127,16 @@ impl App {
         let mut settings_out: Option<crate::shade::SettingsOut> = None;
         let mut power_armed = self.power_armed;
         let mut power_run: Option<shell::Power> = None;
+        let mut mixer_open = self.mixer_open;
+        if mixer_open && (self.mix_read.elapsed() > Duration::from_millis(1500) || self.mix_apps.is_empty()) && !ctx.input(|i| i.pointer.any_down()) {
+            self.mix_apps = crate::mixer::apps();
+            self.mix_read = Instant::now();
+        }
+        let mix_icons: Vec<Option<TextureHandle>> = if mixer_open { (0..self.mix_apps.len()).map(|i| self.mix_apps[i].exe.clone().and_then(|e| self.icon(ctx, &e))).collect() } else { Vec::new() };
+        let mut mix_set: Option<(usize, f32)> = None;
+        let mut mix_mute: Option<usize> = None;
+        let mut shade_action: Option<&'static str> = None;
+        let awake = self.awake;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-panel"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet notifications");
@@ -1924,7 +2191,16 @@ impl App {
                         }
                         return;
                     }
-                    crate::shade::quick_settings(ui, &p, &self.system);
+                    if mixer_open {
+                        let (set, mute, back) = crate::shade::mixer_sheet(ui, &p, &self.mix_apps, &mix_icons);
+                        mix_set = set;
+                        mix_mute = mute;
+                        if back {
+                            mixer_open = false;
+                        }
+                        return;
+                    }
+                    shade_action = crate::shade::quick_settings(ui, &p, &self.system, awake);
                     if now.active {
                         ui.add_space(12.0);
                         crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
@@ -1982,6 +2258,41 @@ impl App {
         });
         self.power_open = power_open;
         self.power_armed = power_armed;
+        self.mixer_open = mixer_open;
+        if let Some((i, v)) = mix_set {
+            if let Some(a) = self.mix_apps.get_mut(i) {
+                a.set_volume(v);
+                a.volume = v;
+                a.muted = false;
+            }
+        }
+        if let Some(i) = mix_mute {
+            if let Some(a) = self.mix_apps.get_mut(i) {
+                a.muted = !a.muted;
+                a.set_mute(a.muted);
+            }
+        }
+        match shade_action {
+            Some("monet:awake") => {
+                self.awake = !self.awake;
+                shell::keep_awake(self.awake);
+                self.island.alert = Some((Alert::Awake(self.awake), Instant::now()));
+            }
+            Some("monet:pick") => {
+                close = true;
+                self.grab_pending = Some((Grab::Pick, Instant::now()));
+            }
+            Some("monet:text") => {
+                close = true;
+                self.grab_pending = Some((Grab::Text, Instant::now()));
+            }
+            Some("monet:mixer") => {
+                self.mixer_open = true;
+                self.mix_apps = crate::mixer::apps();
+                self.mix_read = Instant::now();
+            }
+            _ => {}
+        }
         self.settings_open = settings_open;
         if let Some(o) = settings_out {
             if o.back {

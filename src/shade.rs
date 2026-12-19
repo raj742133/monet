@@ -179,7 +179,10 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
 
 /// Brightness and volume sliders, then the tile grid (Android 16 layout:
 /// two wide tiles, then icon-only tiles four to a row).
-pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System) {
+/// Returns a Monet action ("monet:awake", "monet:pick", "monet:text",
+/// "monet:mixer") when one of those tiles is clicked.
+pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool) -> Option<&'static str> {
+    let mut action = None;
     let st = sys.state.lock().map(|s| *s).unwrap_or_default();
     let gap = 10.0;
     if let Some(b) = st.brightness {
@@ -226,6 +229,10 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System) {
         ),
         (Tile { id: "shot", glyph: "\u{E722}", label: "Screenshot", sub: None, on: Some(false), wide: false }, None, Some("ms-screenclip:")),
         (Tile { id: "hotspot", glyph: "\u{E704}", label: "Mobile hotspot", sub: None, on: Some(false), wide: false }, None, Some("ms-settings:network-mobilehotspot")),
+        (Tile { id: "awake", glyph: "\u{E7F4}", label: "Keep awake", sub: Some(if awake { "Screen stays on".into() } else { "Off".into() }), on: Some(awake), wide: false }, None, Some("monet:awake")),
+        (Tile { id: "pick", glyph: "\u{E790}", label: "Colour picker", sub: None, on: Some(false), wide: false }, None, Some("monet:pick")),
+        (Tile { id: "ocr", glyph: "\u{E8E9}", label: "Copy text from screen", sub: None, on: Some(false), wide: false }, None, Some("monet:text")),
+        (Tile { id: "mixer", glyph: "\u{E9E9}", label: "Volume mixer", sub: None, on: Some(false), wide: false }, None, Some("monet:mixer")),
     ];
     let width = ui.available_width();
     let cols = 4.0;
@@ -247,13 +254,62 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System) {
                 sys.send(*cmd);
             }
             if let Some(target) = open {
-                shell::open(target);
+                if target.starts_with("monet:") {
+                    action = Some(*target);
+                } else {
+                    shell::open(target);
+                }
             }
         }
         col += span;
         rows = row + 1.0;
     }
     ui.allocate_exact_size(Vec2::new(width, rows * (h + gap) - gap), Sense::hover());
+    action
+}
+
+/// The volume mixer sheet: one slider per app. Returns (app, new volume),
+/// (app, mute toggle) and whether to go back.
+pub fn mixer_sheet(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], icons: &[Option<TextureHandle>]) -> (Option<(usize, f32)>, Option<usize>, bool) {
+    let width = ui.available_width();
+    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+    ui.painter().text(head.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Volume mixer", bold(24.0), p.on_surface);
+    let back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("mx-close")).clicked();
+    ui.add_space(6.0);
+    let (mut set, mut mute) = (None, None);
+    if apps.is_empty() {
+        let (e, _) = ui.allocate_exact_size(Vec2::new(width, 120.0), Sense::hover());
+        ui.painter().text(e.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "\u{E995}", icon(28.0), p.on_variant.gamma_multiply(0.6));
+        ui.painter().text(e.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "No apps are using sound", text(14.0), p.on_variant);
+    }
+    for (i, a) in apps.iter().enumerate() {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+        let ic = Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(20.0));
+        match icons.get(i).and_then(|t| t.as_ref()) {
+            Some(t) => {
+                ui.painter().image(t.id(), ic, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{E7F3}", icon(16.0), p.on_variant);
+            }
+        }
+        ui.painter().text(Pos2::new(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, &a.name, medium(13.5), p.on_surface);
+        if a.active {
+            ui.painter().text(Pos2::new(row.right() - 4.0, row.center().y), Align2::RIGHT_CENTER, "Playing", text(11.5), p.primary);
+        }
+        let level = if a.muted { 0.0 } else { a.volume };
+        let glyph = if a.muted || level == 0.0 { "\u{E74F}" } else if level < 0.34 { "\u{E992}" } else if level < 0.67 { "\u{E994}" } else { "\u{E995}" };
+        let label = if a.muted { "Muted".to_owned() } else { format!("{}%", (a.volume * 100.0).round() as i32) };
+        let (v, m) = slider(ui, p, Id::new(("mx", &a.name)), level, glyph, &label);
+        if let Some(v) = v {
+            set = Some((i, v));
+        }
+        if m {
+            mute = Some(i);
+        }
+        ui.add_space(8.0);
+    }
+    (set, mute, back)
 }
 
 fn time(s: f32) -> String {

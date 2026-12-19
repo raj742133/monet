@@ -106,6 +106,8 @@ pub enum Command {
     Style,
     ClearClipboard,
     EditSnippets,
+    /// Snap the window that was in front when the launcher opened.
+    Snap(crate::shell::Layout),
 }
 
 /// Launcher views, as filter chips under the search bar.
@@ -120,7 +122,24 @@ pub enum Mode {
 
 pub const MODES: [(Mode, &str, char); 4] = [(Mode::All, "All", '\u{E71D}'), (Mode::Windows, "Windows", '\u{E737}'), (Mode::Clipboard, "Clipboard", '\u{E77F}'), (Mode::Emoji, "Emoji", '\u{E76E}')];
 
-const COMMANDS: [(&str, &str, Command, char); 10] = [
+use crate::shell::Layout as L;
+
+const COMMANDS: [(&str, &str, Command, char); 25] = [
+    ("snap window left half", "Snap window: left half", Command::Snap(L::Left), '\u{E7F4}'),
+    ("snap window right half", "Snap window: right half", Command::Snap(L::Right), '\u{E7F4}'),
+    ("snap window maximize maximise full", "Snap window: maximise", Command::Snap(L::Maximize), '\u{E740}'),
+    ("snap window center centre middle", "Snap window: centre", Command::Snap(L::Center), '\u{E7F4}'),
+    ("snap window top half", "Snap window: top half", Command::Snap(L::Top), '\u{E7F4}'),
+    ("snap window bottom half", "Snap window: bottom half", Command::Snap(L::Bottom), '\u{E7F4}'),
+    ("snap window top left quarter", "Snap window: top-left quarter", Command::Snap(L::TopLeft), '\u{E7F4}'),
+    ("snap window top right quarter", "Snap window: top-right quarter", Command::Snap(L::TopRight), '\u{E7F4}'),
+    ("snap window bottom left quarter", "Snap window: bottom-left quarter", Command::Snap(L::BottomLeft), '\u{E7F4}'),
+    ("snap window bottom right quarter", "Snap window: bottom-right quarter", Command::Snap(L::BottomRight), '\u{E7F4}'),
+    ("snap window left third", "Snap window: left third", Command::Snap(L::LeftThird), '\u{E7F4}'),
+    ("snap window center centre middle third", "Snap window: centre third", Command::Snap(L::CenterThird), '\u{E7F4}'),
+    ("snap window right third", "Snap window: right third", Command::Snap(L::RightThird), '\u{E7F4}'),
+    ("snap window left two thirds", "Snap window: left two thirds", Command::Snap(L::LeftTwoThirds), '\u{E7F4}'),
+    ("snap window right two thirds", "Snap window: right two thirds", Command::Snap(L::RightTwoThirds), '\u{E7F4}'),
     ("snippets edit text expand", "Edit snippets", Command::EditSnippets, '\u{E70F}'),
     ("lock screen", "Lock", Command::Lock, '\u{E72E}'),
     ("shut down shutdown power off restart reboot sleep sign out log off", "Power options", Command::Power, '\u{E7E8}'),
@@ -179,8 +198,10 @@ pub fn suggestions(query: &str, mode: Mode, src: &Sources) -> Vec<Extra> {
             if q.chars().count() >= 2 {
                 let mut seen = Vec::new();
                 for (keys, title, cmd, glyph) in COMMANDS {
-                    let hit = title.to_lowercase().starts_with(&q) || keys.split(' ').any(|k| k.starts_with(&q)) || (q.len() >= 4 && keys.contains(q.as_str()));
-                    if hit && !seen.contains(&cmd) && seen.len() < 2 {
+                    let hit = title.to_lowercase().starts_with(&q) || words_match(&q, keys);
+                    // "snap" lists every layout; other words, the best two.
+                    let cap = if "snap window".starts_with(&q) || q.starts_with("snap") { 16 } else { 2 };
+                    if hit && !seen.contains(&cmd) && seen.len() < cap {
                         seen.push(cmd);
                         head.push(Extra::Command(title, cmd, glyph));
                     }
@@ -260,7 +281,7 @@ pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) 
     let lower = q.to_lowercase();
     if lower.chars().count() >= 2 {
         for (keys, title, uri, glyph) in SETTINGS {
-            let hit = title.to_lowercase().starts_with(&lower) || keys.split(' ').any(|k| k.starts_with(&lower)) || (lower.len() >= 4 && keys.contains(lower.as_str()));
+            let hit = title.to_lowercase().starts_with(&lower) || words_match(&lower, keys);
             if hit && out.len() < 3 {
                 out.push(Extra::Setting(title, uri, glyph));
             }
@@ -327,6 +348,13 @@ fn encode(q: &str) -> String {
         }
     }
     s
+}
+
+/// Every typed word starts one of the key words: "snap left th" matches
+/// "snap window left third".
+fn words_match(q: &str, keys: &str) -> bool {
+    let words: Vec<&str> = q.split_whitespace().collect();
+    !words.is_empty() && words.iter().all(|w| keys.split(' ').any(|k| k.starts_with(w)))
 }
 
 /// A Google search address for the query.
@@ -451,6 +479,15 @@ mod tests {
         assert_eq!(calc("2+"), None);
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(web_url("rust egui & co"), "https://www.google.com/search?q=rust+egui+%26+co");
+    }
+
+    #[test]
+    fn multi_word_commands() {
+        let src = Sources { recent: &[], windows: &[], clips: &[], snippets: &[] };
+        let r = suggestions("snap left third", Mode::All, &src);
+        assert!(matches!(r[0], Extra::Command(_, Command::Snap(crate::shell::Layout::LeftThird), _)), "{r:?}");
+        let r = suggestions("snap right h", Mode::All, &src);
+        assert!(matches!(r[0], Extra::Command(_, Command::Snap(crate::shell::Layout::Right), _)), "{r:?}");
     }
 
     #[test]

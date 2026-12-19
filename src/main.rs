@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod capture;
 mod clipboard;
 mod downloads;
 mod emoji;
@@ -9,6 +10,7 @@ mod icons;
 mod iconstyle;
 mod island;
 mod launcher;
+mod mixer;
 mod live;
 mod media;
 mod motion;

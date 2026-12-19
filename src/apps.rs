@@ -124,7 +124,7 @@ fn own_pid() -> u32 {
     std::process::id()
 }
 
-fn exe_of(pid: u32) -> Option<PathBuf> {
+pub fn exe_of(pid: u32) -> Option<PathBuf> {
     // SAFETY: the handle is closed before returning; the buffer length is passed.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -136,7 +136,7 @@ fn exe_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
-fn display_name(exe: &Path) -> String {
+pub fn display_name(exe: &Path) -> String {
     let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // "chrome" reads better as "Chrome".
     let mut c = stem.chars();

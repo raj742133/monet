@@ -367,3 +367,145 @@ unsafe extern "system" fn no_frame_proc(
     // SAFETY: forwards to the next procedure in the chain (winit's).
     unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
+
+/// Window layouts for snapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    LeftThird,
+    CenterThird,
+    RightThird,
+    LeftTwoThirds,
+    RightTwoThirds,
+    Maximize,
+    Center,
+}
+
+impl Layout {
+    /// The layout's rectangle as fractions of the work area: x, y, w, h.
+    pub fn frac(self) -> (f32, f32, f32, f32) {
+        let t = 1.0 / 3.0;
+        match self {
+            Layout::Left => (0.0, 0.0, 0.5, 1.0),
+            Layout::Right => (0.5, 0.0, 0.5, 1.0),
+            Layout::Top => (0.0, 0.0, 1.0, 0.5),
+            Layout::Bottom => (0.0, 0.5, 1.0, 0.5),
+            Layout::TopLeft => (0.0, 0.0, 0.5, 0.5),
+            Layout::TopRight => (0.5, 0.0, 0.5, 0.5),
+            Layout::BottomLeft => (0.0, 0.5, 0.5, 0.5),
+            Layout::BottomRight => (0.5, 0.5, 0.5, 0.5),
+            Layout::LeftThird => (0.0, 0.0, t, 1.0),
+            Layout::CenterThird => (t, 0.0, t, 1.0),
+            Layout::RightThird => (2.0 * t, 0.0, t, 1.0),
+            Layout::LeftTwoThirds => (0.0, 0.0, 2.0 * t, 1.0),
+            Layout::RightTwoThirds => (t, 0.0, 2.0 * t, 1.0),
+            Layout::Maximize => (0.0, 0.0, 1.0, 1.0),
+            Layout::Center => (0.15, 0.1, 0.7, 0.8),
+        }
+    }
+}
+
+/// Target rectangle (left, top, right, bottom) for a layout in a work area,
+/// with an even gap around and between windows.
+pub fn layout_rect(work: (i32, i32, i32, i32), l: Layout, gap: i32) -> (i32, i32, i32, i32) {
+    let (wl, wt, wr, wb) = work;
+    let (w, h) = ((wr - wl) as f32, (wb - wt) as f32);
+    let (fx, fy, fw, fh) = l.frac();
+    let mut r = (wl + (fx * w).round() as i32, wt + (fy * h).round() as i32, wl + ((fx + fw) * w).round() as i32, wt + ((fy + fh) * h).round() as i32);
+    // Full gap at screen edges, half between neighbours.
+    let half = gap / 2;
+    r.0 += if r.0 == wl { gap } else { half };
+    r.1 += if r.1 == wt { gap } else { half };
+    r.2 -= if r.2 == wr { gap } else { half };
+    r.3 -= if r.3 == wb { gap } else { half };
+    r
+}
+
+/// Moves the window into a layout on its monitor.
+pub fn snap(hwnd: isize, l: Layout) {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::{
+            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+        },
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow},
+    };
+    let h = HWND(hwnd as *mut _);
+    // SAFETY: plain Win32 calls on a handle that may have gone stale.
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return;
+        }
+        if l == Layout::Maximize {
+            let _ = ShowWindow(h, SW_MAXIMIZE);
+            return;
+        }
+        if IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let w = mi.rcWork;
+        let (l_, t, r, b) = layout_rect((w.left, w.top, w.right, w.bottom), l, 8);
+        // Windows 10/11 windows carry invisible resize borders: aim the
+        // visible frame, not the outer rectangle, at the target.
+        let mut outer = RECT::default();
+        let mut frame = RECT::default();
+        let _ = GetWindowRect(h, &mut outer);
+        let ok = DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut frame as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok();
+        let (dl, dt, dr, db) = if ok { (frame.left - outer.left, frame.top - outer.top, outer.right - frame.right, outer.bottom - frame.bottom) } else { (0, 0, 0, 0) };
+        let _ = SetWindowPos(h, None, l_ - dl, t - dt, (r - l_) + dl + dr, (b - t) + dt + db, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// The foreground window, unless it is one of Monet's or the desktop.
+pub fn foreground_app() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries.
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        (!matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")).then_some(h.0 as isize)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn rects() {
+        let work = (0, 0, 1920, 1080);
+        assert_eq!(layout_rect(work, Layout::Left, 8), (8, 8, 956, 1072));
+        assert_eq!(layout_rect(work, Layout::Right, 8), (964, 8, 1912, 1072));
+        assert_eq!(layout_rect(work, Layout::BottomRight, 8), (964, 544, 1912, 1072));
+        assert_eq!(layout_rect(work, Layout::CenterThird, 0), (640, 0, 1280, 1080));
+    }
+}
+
+/// Keeps the PC and display awake while on (held by the calling thread,
+/// which for Monet is the UI thread that lives as long as the app).
+pub fn keep_awake(on: bool) {
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    // SAFETY: plain call; ES_CONTINUOUS alone clears the request.
+    unsafe {
+        SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS });
+    }
+}
