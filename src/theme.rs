@@ -201,12 +201,17 @@ pub fn install_fonts(ctx: &egui::Context) {
     let bold = add(&mut fonts, "bold", &["segoeuib.ttf", "seguisb.ttf"]);
     let icons = add(&mut fonts, "icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
     let symbols = add(&mut fonts, "symbols", &["seguisym.ttf"]);
+    // Emoji outlines (one colour; egui draws no colour glyphs).
+    let emoji = add(&mut fonts, "emoji", &["seguiemj.ttf"]);
     let base: Vec<String> = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
     let mut chain = |first: Option<&str>| -> Vec<String> {
         let mut v: Vec<String> = first.into_iter().map(str::to_owned).collect();
         v.extend(base.iter().cloned());
         if symbols {
             v.push("symbols".into());
+        }
+        if emoji {
+            v.push("emoji".into());
         }
         v
     };

@@ -2,6 +2,8 @@
 
 mod apps;
 mod clipboard;
+mod downloads;
+mod emoji;
 mod hook;
 mod icons;
 mod iconstyle;

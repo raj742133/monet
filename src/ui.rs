@@ -82,6 +82,21 @@ pub struct App {
     /// When the pointer was last over the icon or the previews.
     preview_seen: Instant,
     thumbs: crate::preview::Thumbs,
+    /// Newest files in Downloads, for the dock's stack.
+    downloads: Vec<crate::downloads::File>,
+    downloads_read: Instant,
+    /// The stack's grid: open, when, and whether it has had focus.
+    stack_open: Option<(Instant, bool)>,
+    /// The stack icon's x on screen (points).
+    stack_x: f32,
+    dl_watch: crate::downloads::Watch,
+    /// Notifications dismissed here, hidden before Windows confirms.
+    gone_notes: std::collections::HashSet<u32>,
+    dl_polled: Instant,
+    /// A download in progress, for the island.
+    dl_now: Option<crate::downloads::Progress>,
+    /// A download that just finished: name, file, when.
+    dl_done: Option<(String, PathBuf, Instant)>,
     dock_passthrough: bool,
     panel_closed_at: Instant,
     corner_since: Option<Instant>,
@@ -117,6 +132,7 @@ enum Alert {
     TimerDone,
     CapsOn,
     CapsOff,
+    Copied,
 }
 
 struct Island {
@@ -199,6 +215,15 @@ impl App {
             preview_rest: None,
             preview_seen: Instant::now(),
             thumbs: crate::preview::Thumbs::default(),
+            downloads: crate::downloads::recent(12),
+            downloads_read: Instant::now(),
+            stack_open: None,
+            stack_x: 0.0,
+            dl_watch: crate::downloads::Watch::default(),
+            gone_notes: Default::default(),
+            dl_polled: Instant::now(),
+            dl_now: None,
+            dl_done: None,
             dock_passthrough: false,
             panel_closed_at: Instant::now() - Duration::from_secs(10),
             corner_since: None,
@@ -289,6 +314,20 @@ impl eframe::App for App {
         };
         self.dark = dark;
         theme::apply(ctx, &self.pal(), dark);
+        if self.dl_polled.elapsed() > Duration::from_millis(900) {
+            let (now, done) = self.dl_watch.tick();
+            self.dl_now = now;
+            if let Some((name, path)) = done.into_iter().last() {
+                self.dl_done = Some((name, path, Instant::now()));
+                self.downloads = crate::downloads::recent(12);
+                shell::chime();
+            }
+            self.dl_polled = Instant::now();
+        }
+        if self.downloads_read.elapsed() > Duration::from_secs(3) {
+            self.downloads = crate::downloads::recent(12);
+            self.downloads_read = Instant::now();
+        }
         if self.last_refresh.elapsed() > Duration::from_millis(800) {
             self.entries = apps::entries(&self.pins);
             self.last_refresh = Instant::now();
@@ -358,6 +397,7 @@ impl eframe::App for App {
         self.watch_system();
         self.island(ctx);
         self.previews(ctx);
+        self.stack(ctx);
         if self.launcher.open {
             self.launcher(ctx);
         }
@@ -443,7 +483,7 @@ impl App {
         let n = self.entries.len();
         // Slots: app drawer, the apps, then the status pill (clock, radios,
         // battery, notifications) that stands in for the hidden taskbar's tray.
-        let slots = n + 2;
+        let slots = n + 3;
         let width = ((slots - 1) as f32 * SLOT + STATUS_W + 52.0).min(DOCK_MAX_W);
         let (sw, sh) = screen(ctx);
         let ppp = ctx.pixels_per_point().max(0.5);
@@ -463,7 +503,7 @@ impl App {
         let at_edge = cy >= sh - 2.0 && cx >= left - 60.0 && cx <= right + 60.0;
         let covered = shell::foreground_covers(left * ppp, top * ppp, right * ppp, bottom * ppp);
         let popup = egui::Popup::is_any_open(ctx);
-        let busy = over || at_edge || popup || self.launcher.open || self.preview.is_some();
+        let busy = over || at_edge || popup || self.launcher.open || self.preview.is_some() || self.stack_open.is_some();
         if busy {
             self.dock_linger = Instant::now();
         }
@@ -501,6 +541,7 @@ impl App {
 
         let mut activate: Option<usize> = None;
         let mut preview_open: Option<(PathBuf, f32)> = None;
+        let mut stack_toggle = false;
         let mut toggle_pin: Option<usize> = None;
         let mut bell = false;
         let mut drawer = false;
@@ -528,6 +569,40 @@ impl App {
                     continue;
                 }
                 let cx = start_x + (i as f32 + 0.5) * SLOT;
+                if i == slots - 2 {
+                    // The Downloads stack: the newest files fanned in a tile.
+                    let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - cx).abs() / (SLOT * 2.2))).max(0.0));
+                    let scale = crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST);
+                    let size = ICON * scale;
+                    let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
+                    let resp = ui.interact(rect, Id::new("stack"), Sense::click());
+                    let on = self.stack_open.is_some();
+                    let tile = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.88));
+                    ui.painter().rect_filled(tile, CornerRadius::same((size * 0.32) as u8), if on { p.primary } else if resp.hovered() { p.secondary_container } else { p.container_high });
+                    let files: Vec<PathBuf> = self.downloads.iter().take(3).map(|f| f.path.clone()).collect();
+                    let mut drawn = 0;
+                    for (k, f) in files.iter().enumerate().rev() {
+                        if let Some(t) = self.icon(ctx, f) {
+                            let off = Vec2::new((k as f32 - 1.0) * size * 0.13, -(k as f32) * size * 0.05);
+                            let r = Rect::from_center_size(tile.center() + off + Vec2::new(0.0, size * 0.04), Vec2::splat(size * (0.5 - 0.05 * k as f32)));
+                            ui.painter().image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(1.0 - 0.25 * k as f32));
+                            drawn += 1;
+                        }
+                    }
+                    if drawn == 0 {
+                        ui.painter().text(tile.center(), Align2::CENTER_CENTER, "\u{E896}", icon_font(size * 0.4), if on { p.on_primary } else { p.on_secondary_container });
+                    }
+                    // A small download arrow badge says what the stack is.
+                    let badge = tile.right_bottom() - Vec2::new(size * 0.12, size * 0.12);
+                    ui.painter().circle_filled(badge, size * 0.16, p.primary);
+                    ui.painter().text(badge, Align2::CENTER_CENTER, "\u{E896}", icon_font(size * 0.17), p.on_primary);
+                    if resp.clicked() {
+                        stack_toggle = true;
+                        self.stack_x = (sw - width) / 2.0 + rect.center().x;
+                    }
+                    tooltip(ui, &p, rect, resp.hovered() && !on, "Downloads");
+                    continue;
+                }
                 let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - cx).abs() / (SLOT * 2.2))).max(0.0));
                 let scale = crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST);
                 let size = ICON * scale;
@@ -623,6 +698,11 @@ impl App {
                 let label = if entry.windows.len() > 1 { format!("{}  ·  {} windows", entry.name, entry.windows.len()) } else { entry.name.clone() };
                 tooltip(ui, &p, rect, resp.hovered() && !previewing && self.preview.is_none(), &label);
             }
+        }
+        if stack_toggle {
+            self.stack_open = if self.stack_open.is_some() { None } else { Some((Instant::now(), false)) };
+            self.downloads = crate::downloads::recent(12);
+            self.preview = None;
         }
         if let Some(pv) = preview_open {
             self.preview = Some(pv);
@@ -751,6 +831,13 @@ impl App {
         let hud = if expanded || heads.is_some() || self.panel_open { None } else { self.hud };
         let heads_icon = heads.as_ref().and_then(|it| self.app_icon(ctx, &it.app));
         let timer = self.island.timer.filter(|t| t.running());
+        // Downloads: in progress, or just finished (for a few seconds).
+        if self.dl_done.as_ref().is_some_and(|d| d.2.elapsed() > Duration::from_secs(6)) {
+            self.dl_done = None;
+        }
+        let dl_done = self.dl_done.clone();
+        let dl_now = if dl_done.is_some() { None } else { self.dl_now.clone() };
+        let dl_icon = dl_done.as_ref().and_then(|d| self.icon(ctx, &d.1));
         let privacy = [(stats.cam_in_use, Color32::from_rgb(0x4C, 0xD9, 0x64)), (stats.mic_in_use, Color32::from_rgb(0xFF, 0x9F, 0x0A))];
         let dots = privacy.iter().filter(|d| d.0).count() as f32;
         let mut open_shade = false;
@@ -760,6 +847,10 @@ impl App {
             (380.0, 66.0)
         } else if alert.is_some() {
             (260.0, 44.0)
+        } else if dl_done.is_some() {
+            (320.0, 48.0)
+        } else if dl_now.is_some() {
+            (330.0, 44.0)
         } else if timer.is_some() || now.active {
             (280.0, 38.0)
         } else {
@@ -821,7 +912,13 @@ impl App {
                 let bg = ui.interact(r, Id::new("island_bg"), Sense::click());
                 hovered = bg.hovered() || ui.rect_contains_pointer(r);
                 if bg.clicked() && !island.expanded {
-                    if heads.is_some() { open_shade = true } else { toggle = true }
+                    if heads.is_some() {
+                        open_shade = true
+                    } else if let Some(d) = dl_done.as_ref() {
+                        open_file = Some(d.1.clone());
+                    } else {
+                        toggle = true
+                    }
                 }
                 // Privacy dots ride on the right edge of every collapsed state.
                 let mut right = r.right() - 14.0;
@@ -895,11 +992,47 @@ impl App {
                         Alert::TimerDone => ("\u{E916}", "Focus session done", p.primary),
                         Alert::CapsOn => ("\u{E765}", "Caps Lock on", Color32::WHITE),
                         Alert::CapsOff => ("\u{E765}", "Caps Lock off", Color32::from_gray(150)),
+                        Alert::Copied => ("\u{E8C8}", "Copied to clipboard", Color32::WHITE),
                     };
                     let c = Pos2::new(r.left() + 26.0, r.center().y);
                     ui.painter().circle_filled(c, 14.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });
                     ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(13.0), if a == Alert::TimerDone { p.on_primary } else { col });
                     ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(13.5), col);
+                } else if let Some((name, _, _)) = dl_done.as_ref() {
+                    // Finished: the file's icon, its name, "Open".
+                    let ic = Rect::from_center_size(Pos2::new(r.left() + 26.0, r.center().y), Vec2::splat(26.0));
+                    match dl_icon.as_ref() {
+                        Some(t) => {
+                            ui.painter().image(t.id(), ic, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            ui.painter().circle_filled(ic.center(), 13.0, p.primary);
+                            ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{E73E}", icon_font(12.0), p.on_primary);
+                        }
+                    }
+                    ui.painter().text(Pos2::new(r.left() + 48.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Downloaded", crate::shade::text(11.0), p.primary);
+                    ui.painter().text(Pos2::new(r.left() + 48.0, r.center().y + 8.0), Align2::LEFT_CENTER, clip(name, 26), crate::shade::medium(13.0), Color32::WHITE);
+                    let chip = Rect::from_min_size(Pos2::new(body.right() - 60.0, r.center().y - 13.0), Vec2::new(54.0, 26.0));
+                    ui.painter().rect_filled(chip, CornerRadius::same(13), p.primary);
+                    ui.painter().text(chip.center(), Align2::CENTER_CENTER, "Open", crate::shade::medium(12.0), p.on_primary);
+                } else if let Some(d) = dl_now.as_ref() {
+                    // In progress: an indeterminate ring (browsers keep the total
+                    // to themselves), the name, and size and speed.
+                    let c = Pos2::new(r.left() + 22.0, r.center().y);
+                    let spin = ctx.input(|i| i.time) as f32 * 4.0;
+                    ui.painter().circle_stroke(c, 9.0, Stroke::new(3.0, Color32::from_gray(55)));
+                    let pts: Vec<Pos2> = (0..20).map(|k| c + Vec2::angled(spin + k as f32 * 0.09) * 9.0).collect();
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(3.0, p.primary)));
+                    ui.painter().text(Pos2::new(c.x + 20.0, r.center().y), Align2::LEFT_CENTER, clip(&d.name, 20), crate::shade::medium(12.5), Color32::WHITE);
+                    let mut stat = crate::downloads::size_text(d.size);
+                    if d.speed > 1000.0 {
+                        stat = format!("{stat} · {}/s", crate::downloads::size_text(d.speed as u64));
+                    }
+                    if d.others > 0 {
+                        stat = format!("+{} · {stat}", d.others);
+                    }
+                    ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, stat, crate::shade::text(11.5), p.primary);
+                    ctx.request_repaint_after(Duration::from_millis(33));
                 } else if let Some(tm) = timer {
                     let c = Pos2::new(r.left() + 22.0, r.center().y);
                     crate::island::ring(ui.painter(), c, 9.0, 3.0, 1.0 - tm.progress(), p.primary, Color32::from_gray(55));
@@ -1019,6 +1152,124 @@ impl App {
         self.launcher.selected = 0;
         self.launcher.mode = crate::launcher::Mode::All;
         self.panel_open = false;
+    }
+
+    /// The Downloads stack opened: a grid of the newest files above the dock.
+    fn stack(&mut self, ctx: &egui::Context) {
+        let Some((opened, mut focused)) = self.stack_open else { return };
+        if self.panel_open || self.launcher.open {
+            self.stack_open = None;
+            return;
+        }
+        let p = self.pal();
+        let (sw, sh) = screen(ctx);
+        let cols = 4usize;
+        let rows = self.downloads.len().div_ceil(cols).clamp(1, 3);
+        let (w, h) = (cols as f32 * 104.0 + 36.0, rows as f32 * 112.0 + 92.0);
+        let x = (self.stack_x - w / 2.0).clamp(12.0, sw - w - 12.0);
+        let y = sh - DOCK_H - h + 18.0;
+        let builder = ViewportBuilder::default()
+            .with_title("Monet downloads")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size([w, h])
+            .with_position([x, y]);
+        let files = self.downloads.clone();
+        let mut icons: Vec<Option<TextureHandle>> = files.iter().map(|f| self.icon(ctx, &f.path)).collect();
+        let mut close = false;
+        let mut open: Option<PathBuf> = None;
+        let mut reveal: Option<PathBuf> = None;
+        let mut open_folder = false;
+        let enter = crate::motion::spring(ctx, Id::new("stack-enter"), 1.0, crate::motion::DEFAULT);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-downloads"), builder, |vui, _| {
+            let ctx = vui.ctx().clone();
+            shell::clean_window("Monet downloads");
+            place(&ctx, "downloads", Pos2::new(x, y), Some(Vec2::new(w, h)));
+            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            if ctx.input(|i| i.viewport().focused == Some(true)) {
+                focused = true;
+            } else if focused && !egui::Popup::is_any_open(&ctx) {
+                close = true;
+            } else if opened.elapsed() < Duration::from_millis(1000) {
+                shell::force_foreground("Monet downloads");
+            }
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
+                let r = ui.max_rect().shrink(6.0);
+                let r = Rect::from_min_max(r.min + Vec2::new(0.0, (1.0 - enter) * 16.0), r.max);
+                for k in 1..=3 {
+                    ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(28 + k * 2), Color32::from_black_alpha(14));
+                }
+                ui.painter().rect_filled(r, CornerRadius::same(28), p.container);
+                ui.painter().text(r.left_top() + Vec2::new(24.0, 30.0), Align2::LEFT_CENTER, "Downloads", crate::shade::bold(18.0), p.on_surface);
+                let btn = Rect::from_min_size(Pos2::new(r.right() - 126.0, r.top() + 12.0), Vec2::new(110.0, 36.0));
+                let b = ui.interact(btn, Id::new("stack-folder"), Sense::click());
+                ui.painter().rect_filled(btn, CornerRadius::same(18), if b.hovered() { p.primary } else { p.secondary_container });
+                let ink = if b.hovered() { p.on_primary } else { p.on_secondary_container };
+                ui.painter().text(btn.left_center() + Vec2::new(20.0, 0.0), Align2::CENTER_CENTER, "\u{E8DA}", icon_font(13.0), ink);
+                ui.painter().text(btn.left_center() + Vec2::new(36.0, 0.0), Align2::LEFT_CENTER, "Open folder", crate::shade::medium(12.5), ink);
+                if b.clicked() {
+                    open_folder = true;
+                }
+                if files.is_empty() {
+                    ui.painter().text(r.center() + Vec2::new(0.0, 20.0), Align2::CENTER_CENTER, "Nothing downloaded yet", crate::shade::text(14.0), p.on_variant);
+                }
+                for (k, f) in files.iter().take(cols * 3).enumerate() {
+                    let cell = Rect::from_min_size(Pos2::new(r.left() + 12.0 + (k % cols) as f32 * 104.0, r.top() + 60.0 + (k / cols) as f32 * 112.0), Vec2::new(100.0, 106.0));
+                    let id = Id::new(("stack-file", k));
+                    let resp = ui.interact(cell, id, Sense::click());
+                    let hover = crate::motion::spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+                    if hover > 0.01 {
+                        ui.painter().rect_filled(cell, CornerRadius::same(18), p.secondary_container.gamma_multiply(hover));
+                    }
+                    let ir = Rect::from_center_size(Pos2::new(cell.center().x, cell.top() + 34.0), Vec2::splat(44.0 + 4.0 * hover));
+                    match icons.get_mut(k).and_then(|t| t.take()) {
+                        Some(t) => {
+                            ui.painter().image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            ui.painter().text(ir.center(), Align2::CENTER_CENTER, if f.size == 0 { "\u{E8B7}" } else { "\u{E8A5}" }, icon_font(30.0), p.on_variant);
+                        }
+                    }
+                    ui.painter().text(Pos2::new(cell.center().x, cell.top() + 66.0), Align2::CENTER_TOP, clip(&f.name, 13), crate::shade::text(12.0), p.on_surface);
+                    let age = ago(f.modified.elapsed().unwrap_or_default());
+                    let sub = if f.size > 0 { format!("{} · {age}", crate::downloads::size_text(f.size)) } else { age };
+                    ui.painter().text(Pos2::new(cell.center().x, cell.top() + 84.0), Align2::CENTER_TOP, clip(&sub, 18), crate::shade::text(10.5), p.on_variant);
+                    if resp.clicked() {
+                        open = Some(f.path.clone());
+                    }
+                    resp.on_hover_text(&f.name).context_menu(|ui| {
+                        if ui.button("Open").clicked() {
+                            open = Some(f.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Show in folder").clicked() {
+                            reveal = Some(f.path.clone());
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(f) = open {
+            shell::open(&f.to_string_lossy());
+            close = true;
+        }
+        if let Some(f) = reveal {
+            crate::downloads::reveal(&f);
+            close = true;
+        }
+        if open_folder {
+            if let Some(d) = crate::downloads::folder() {
+                shell::open(&d.to_string_lossy());
+            }
+            close = true;
+        }
+        self.stack_open = if close { None } else { Some((opened, focused)) };
     }
 
     /// Live thumbnails of the hovered app's windows, above its dock icon.
@@ -1174,6 +1425,8 @@ impl App {
         let mut mode = self.launcher.mode;
         let wins: Vec<(isize, String, String, PathBuf)> = self.entries.iter().flat_map(|e| e.windows.iter().map(move |w| (w.hwnd, w.title.clone(), e.name.clone(), e.exe.clone()))).collect();
         let clips: Vec<(String, String)> = self.clips.items().into_iter().map(|c| (c.text, ago(c.at.elapsed()))).collect();
+        let snippets = crate::emoji::snippets::all();
+        let mut emoji_pick: Option<&'static str> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-launcher"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet launcher");
@@ -1198,7 +1451,15 @@ impl App {
                 mode = modes[if back { (at + modes.len() - 1) % modes.len() } else { (at + 1) % modes.len() }].0;
                 selected = 0;
             }
-            let list_mode = mode != crate::launcher::Mode::All;
+            // ":" jumps to the emoji picker.
+            if mode == crate::launcher::Mode::All && query.starts_with(':') {
+                mode = crate::launcher::Mode::Emoji;
+                query = query.trim_start_matches(':').to_owned();
+                selected = 0;
+            }
+            let emoji_mode = mode == crate::launcher::Mode::Emoji;
+            let emojis = if emoji_mode { crate::emoji::search(&query) } else { Vec::new() };
+            let list_mode = mode != crate::launcher::Mode::All && !emoji_mode;
             // With no query: frequent apps first, then everything A-Z.
             let mut sections: Vec<(&str, Vec<crate::launcher::AppItem>)> = Vec::new();
             if list_mode {
@@ -1217,12 +1478,30 @@ impl App {
                 sections.push(("Results", crate::launcher::filter(&items, &query).into_iter().cloned().collect()));
             }
             sections.retain(|s| !s.1.is_empty());
-            let extras = crate::launcher::suggestions(&query, mode, &crate::launcher::Sources { recent: &recent, windows: &wins, clips: &clips });
+            let extras = crate::launcher::suggestions(&query, mode, &crate::launcher::Sources { recent: &recent, windows: &wins, clips: &clips, snippets: &snippets });
             let flat: Vec<&crate::launcher::AppItem> = sections.iter().flat_map(|s| s.1.iter()).collect();
             let cols = 6usize;
             let count = flat.len();
             let key = |k| ctx.input(|i| i.key_pressed(k));
-            if list_mode {
+            const ECOLS: usize = 10;
+            if emoji_mode {
+                let n = emojis.len();
+                if key(egui::Key::ArrowRight) {
+                    selected = (selected + 1).min(n.saturating_sub(1));
+                }
+                if key(egui::Key::ArrowLeft) {
+                    selected = selected.saturating_sub(1);
+                }
+                if key(egui::Key::ArrowDown) {
+                    selected = (selected + ECOLS).min(n.saturating_sub(1));
+                }
+                if key(egui::Key::ArrowUp) {
+                    selected = selected.saturating_sub(ECOLS);
+                }
+                if key(egui::Key::Enter) {
+                    emoji_pick = emojis.get(selected).copied();
+                }
+            } else if list_mode {
                 // A plain list: up and down, Enter runs the row.
                 if key(egui::Key::ArrowDown) {
                     selected = (selected + 1).min(extras.len().saturating_sub(1));
@@ -1233,19 +1512,19 @@ impl App {
                 if key(egui::Key::Enter) {
                     extra_run = extras.get(selected).cloned();
                 }
-            } else if key(egui::Key::ArrowRight) {
+            } else if !emoji_mode && key(egui::Key::ArrowRight) {
                 selected = (selected + 1).min(count.saturating_sub(1));
             }
-            if key(egui::Key::ArrowLeft) {
+            if !emoji_mode && !list_mode && key(egui::Key::ArrowLeft) {
                 selected = selected.saturating_sub(1);
             }
-            if !list_mode && key(egui::Key::ArrowDown) {
+            if !list_mode && !emoji_mode && key(egui::Key::ArrowDown) {
                 selected = (selected + cols).min(count.saturating_sub(1));
             }
-            if !list_mode && key(egui::Key::ArrowUp) {
+            if !list_mode && !emoji_mode && key(egui::Key::ArrowUp) {
                 selected = selected.saturating_sub(cols);
             }
-            if !list_mode && key(egui::Key::Enter) {
+            if !list_mode && !emoji_mode && key(egui::Key::Enter) {
                 // A sum wins over apps; with no app left, the first suggestion runs.
                 match (extras.first(), flat.get(selected)) {
                     (Some(e @ crate::launcher::Extra::Calc(..)), _) => extra_run = Some(e.clone()),
@@ -1271,6 +1550,7 @@ impl App {
                         crate::launcher::Mode::All => "Search apps, files, settings, or type a sum",
                         crate::launcher::Mode::Windows => "Search open windows",
                         crate::launcher::Mode::Clipboard => "Search what you copied",
+                        crate::launcher::Mode::Emoji => "Search emoji: heart, fire, thumbs up",
                     }).frame(egui::Frame::NONE).font(crate::shade::text(18.0)).vertical_align(egui::Align::Center),
                 );
                 edit.request_focus();
@@ -1309,6 +1589,46 @@ impl App {
                 let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                 let cell = Vec2::new(grid.width() / cols as f32, 112.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut g, |ui| {
+                    if emoji_mode {
+                        let cw = grid.width() / ECOLS as f32;
+                        let rows = emojis.len().div_ceil(ECOLS);
+                        let origin = ui.cursor().min;
+                        ui.allocate_space(Vec2::new(grid.width(), rows as f32 * 72.0 + 30.0));
+                        for (k, e) in emojis.iter().enumerate() {
+                            let cell = Rect::from_min_size(origin + Vec2::new((k % ECOLS) as f32 * cw, (k / ECOLS) as f32 * 72.0), Vec2::new(cw, 72.0)).shrink(4.0);
+                            if !cell.intersects(ui.clip_rect()) {
+                                continue;
+                            }
+                            let id = Id::new(("emoji", k));
+                            let resp = ui.interact(cell, id, Sense::click());
+                            if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                selected = k;
+                            }
+                            let sel = crate::motion::spring(&ctx, id.with("s"), if k == selected { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+                            if sel > 0.01 {
+                                ui.painter().rect_filled(cell, CornerRadius::same((20.0 - 6.0 * sel) as u8), p.secondary_container.gamma_multiply(sel));
+                            }
+                            if k == selected && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp)) {
+                                ui.scroll_to_rect(cell, None);
+                            }
+                            let ink = crate::shade::mix(p.on_surface, p.on_secondary_container, sel);
+                            ui.painter().text(cell.center(), Align2::CENTER_CENTER, *e, FontId::proportional(30.0 + 4.0 * sel), ink);
+                            if resp.clicked() {
+                                emoji_pick = Some(e);
+                            }
+                        }
+                        if let Some(e) = emojis.get(selected) {
+                            let name = crate::emoji::name(e);
+                            // A footer strip over the grid's last row.
+                            let strip = Rect::from_min_max(Pos2::new(grid.left() - 8.0, grid.bottom() - 34.0), Pos2::new(grid.right() + 8.0, grid.bottom() + 8.0));
+                            ui.painter().rect_filled(strip, CornerRadius { nw: 0, ne: 0, sw: 32, se: 32 }, p.container_low);
+                            ui.painter().text(Pos2::new(grid.left() + 12.0, grid.bottom() - 10.0), Align2::LEFT_BOTTOM, format!("{e}  {name}  \u{00B7}  Enter copies"), crate::shade::text(12.5), p.on_variant);
+                        }
+                        if emojis.is_empty() {
+                            ui.add_space(40.0);
+                            ui.vertical_centered(|ui| ui.label(egui::RichText::new("No emoji found").color(p.on_variant).size(15.0)));
+                        }
+                    }
                     // A sum answers first; other suggestions follow the apps.
                     let (calc, rest): (Vec<_>, Vec<_>) = extras.iter().cloned().partition(|e| matches!(e, crate::launcher::Extra::Calc(..)));
                     if !calc.is_empty() {
@@ -1375,8 +1695,9 @@ impl App {
                     if !rest.is_empty() {
                         extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query, &mut icon_loader, list_mode.then_some(selected));
                     }
-                    if count == 0 && extras.is_empty() {
+                    if count == 0 && extras.is_empty() && !emoji_mode {
                         let (glyph, title, sub) = match mode {
+                            crate::launcher::Mode::Emoji => ("", "", ""),
                             crate::launcher::Mode::All => ("\u{E721}", "No apps found", ""),
                             crate::launcher::Mode::Windows if query.is_empty() => ("\u{E737}", "No open windows", ""),
                             crate::launcher::Mode::Windows => ("\u{E737}", "No window matches", ""),
@@ -1398,6 +1719,11 @@ impl App {
             });
         });
         self.launcher.recent = recent;
+        if let Some(e) = emoji_pick {
+            crate::clipboard::set_text(e);
+            self.island.alert = Some((Alert::Copied, Instant::now()));
+            close = true;
+        }
         if let Some(e) = extra_run {
             use crate::launcher::Extra;
             match e {
@@ -1421,6 +1747,11 @@ impl App {
                     shell::open(&url);
                     close = true;
                 }
+                Extra::Snippet(_, text) => {
+                    crate::clipboard::set_text(&text);
+                    self.island.alert = Some((Alert::Copied, Instant::now()));
+                    close = true;
+                }
                 Extra::Window(hwnd, ..) => {
                     close = true;
                     apps::focus_window(hwnd);
@@ -1428,6 +1759,7 @@ impl App {
                 Extra::Clip(text, _) => {
                     // Back on the clipboard, ready to paste where you were.
                     crate::clipboard::set_text(&text);
+                    self.island.alert = Some((Alert::Copied, Instant::now()));
                     close = true;
                 }
                 Extra::Command(_, cmd, _) => {
@@ -1441,6 +1773,11 @@ impl App {
                         C::EyeComfort => self.system.send(crate::system::Cmd::ToggleEyeComfort),
                         C::Screenshot => shell::open("ms-screenclip:"),
                         C::Style => open_style = true,
+                        C::EditSnippets => {
+                            if let Some(p) = crate::emoji::snippets::ensure_file() {
+                                let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
+                            }
+                        }
                         C::ClearClipboard => {
                             self.clips.clear();
                             close = false;
@@ -1516,7 +1853,7 @@ impl App {
         let mut panel_focused = self.panel_focused;
         // App icons for the notification groups, looked up in the Start menu.
         let mut groups: Vec<(String, Vec<crate::notifications::Item>)> = Vec::new();
-        for it in &snapshot.items {
+        for it in snapshot.items.iter().filter(|it| !self.gone_notes.contains(&it.id)) {
             match groups.iter_mut().find(|g| g.0 == it.app) {
                 Some(g) => g.1.push(it.clone()),
                 None => groups.push((it.app.clone(), vec![it.clone()])),
@@ -1672,6 +2009,7 @@ impl App {
             shell::power(action);
         }
         for id in dismiss {
+            self.gone_notes.insert(id);
             self.notes.dismiss(id);
         }
         if clear {
@@ -1787,51 +2125,113 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
     }
     let name = if items.len() > 1 { format!("{app}  ·  {}", items.len()) } else { app.to_owned() };
     ui.painter().text(head.left_center() + Vec2::new(34.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(12.5), p.on_variant);
+    // Android 16's shade: the card under the finger peels away, its
+    // neighbours lean along (magnetic), a fling or a long drag sends it off,
+    // the gap closes and the cards below bump into place.
+    let group = Id::new(("note-group", app));
+    let now_t = ctx.input(|i| i.time);
+    let held: Option<(usize, f32)> = ctx.data(|d| d.get_temp(group.with("held")));
+    let bump_at: Option<f64> = ctx.data(|d| d.get_temp(group.with("bump")));
+    let mut held_now: Option<(usize, f32)> = None;
     for (k, it) in items.iter().enumerate() {
         let first = k == 0;
         let last = k == items.len() - 1;
         let body = it.body.replace('\n', " ");
-        let h = if body.is_empty() { 58.0 } else { 76.0 };
-        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click_and_drag());
-        // Swipe sideways to dismiss.
+        let full_h = if body.is_empty() { 58.0 } else { 76.0 };
         let id = Id::new(("swipe", it.id));
-        let mut dx: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
-        if resp.dragged() {
-            dx += resp.drag_delta().x;
-        } else if resp.drag_stopped() {
-            if dx.abs() > width * 0.35 {
-                dismiss.push(it.id);
+        let leave: Option<(f32, f64)> = ctx.data(|d| d.get_temp(id.with("leave")));
+        // Leaving: fly out (180 ms), then the gap closes (240 ms).
+        let (fly, collapse) = match leave {
+            Some((_, t0)) => {
+                let e = (now_t - t0) as f32;
+                ((e / 0.18).min(1.0), ((e - 0.14) / 0.24).clamp(0.0, 1.0))
             }
-            dx = 0.0;
+            None => (0.0, 0.0),
+        };
+        if leave.is_some() {
+            ctx.request_repaint();
+            if collapse >= 1.0 {
+                dismiss.push(it.id);
+                ctx.data_mut(|d| d.insert_temp(group.with("bump"), now_t));
+            }
         }
-        ctx.data_mut(|d| d.insert_temp(id, dx));
-        let shown_dx = ctx.animate_value_with_time(id.with("a"), dx, if resp.dragged() { 0.0 } else { 0.18 });
-        let rect = slot.translate(Vec2::new(shown_dx, 0.0));
-        let fade = (1.0 - shown_dx.abs() / width).clamp(0.2, 1.0);
-        // Android groups: big radius on the group's ends, small between cards.
-        let (big, small) = (22u8, 6u8);
-        let radius = CornerRadius { nw: if first { big } else { small }, ne: if first { big } else { small }, sw: if last { big } else { small }, se: if last { big } else { small } };
-        ui.painter().rect_filled(rect, radius, (if resp.hovered() { p.container_high } else { p.container }).gamma_multiply(fade));
+        let ease_c = 1.0 - (1.0 - collapse).powi(3);
+        let h = (full_h * (1.0 - ease_c)).max(0.0);
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, h.max(0.5)), if leave.is_some() { Sense::hover() } else { Sense::click_and_drag() });
+        let mut dx: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
+        if leave.is_none() {
+            if resp.dragged() {
+                dx += resp.drag_delta().x;
+                held_now = Some((k, dx));
+            } else if resp.drag_stopped() {
+                let v = ctx.input(|i| i.pointer.velocity().x);
+                if dx.abs() > width * 0.35 || (v.abs() > 900.0 && v.signum() == dx.signum()) {
+                    ctx.data_mut(|d| d.insert_temp(id.with("leave"), (if dx == 0.0 { v.signum() } else { dx.signum() }, now_t)));
+                } else {
+                    dx = 0.0;
+                }
+            }
+            ctx.data_mut(|d| d.insert_temp(id, dx));
+        }
+        // Neighbours of the held card lean a little the same way.
+        let lean = match held {
+            Some((hk, hdx)) if hk != k && (hk as i32 - k as i32).abs() == 1 && leave.is_none() => hdx * 0.12,
+            _ => 0.0,
+        };
+        let target = match leave {
+            Some((dir, _)) => dx + (dir * width * 1.1 - dx) * fly,
+            None => dx + lean,
+        };
+        let shown_dx = if resp.dragged() || leave.is_some() { target } else { crate::motion::spring(ctx, id.with("x"), target, crate::motion::FAST) };
+        // After a card leaves, the ones below settle with a short bounce.
+        let bump = bump_at.map_or(0.0, |t0| {
+            let e = (now_t - t0) as f32;
+            if e < 0.6 {
+                ctx.request_repaint();
+                -5.0 * (-e * 7.0).exp() * (e * 22.0).cos()
+            } else {
+                0.0
+            }
+        });
+        let rect = Rect::from_min_size(slot.min, Vec2::new(width, full_h)).translate(Vec2::new(shown_dx, bump * (k as f32 + 1.0).min(3.0) / 3.0));
+        if h < 2.0 {
+            continue;
+        }
+        let fade = (1.0 - shown_dx.abs() / width).clamp(0.0, 1.0) * (1.0 - ease_c);
+        // Group corners: big at the ends, small between; a card peeling
+        // away (or leaning) rounds all its corners.
+        let peel = ((shown_dx.abs()) / 36.0).clamp(0.0, 1.0);
+        let (big, small) = (22.0f32, 6.0f32);
+        let c = |end: bool| (if end { big } else { small + (big - small) * peel }) as u8;
+        let radius = CornerRadius { nw: c(first), ne: c(first), sw: c(last), se: c(last) };
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(Pos2::new(f32::NEG_INFINITY, slot.top()), Pos2::new(f32::INFINITY, slot.top() + h + 2.0))));
+        painter.rect_filled(rect, radius, (if resp.hovered() || resp.dragged() { p.container_high } else { p.container }).gamma_multiply(fade));
         let x = rect.left() + 18.0;
-        ui.painter().text(Pos2::new(x, rect.top() + 14.0), Align2::LEFT_TOP, clip(&it.title, 38), FontId::proportional(14.5), p.on_surface.gamma_multiply(fade));
+        painter.text(Pos2::new(x, rect.top() + 14.0), Align2::LEFT_TOP, clip(&it.title, 38), FontId::proportional(14.5), p.on_surface.gamma_multiply(fade));
         if !body.is_empty() {
-            ui.painter().text(Pos2::new(x, rect.top() + 38.0), Align2::LEFT_TOP, clip(&body, 46), FontId::proportional(12.5), p.on_variant.gamma_multiply(fade));
+            painter.text(Pos2::new(x, rect.top() + 38.0), Align2::LEFT_TOP, clip(&body, 46), FontId::proportional(12.5), p.on_variant.gamma_multiply(fade));
         }
         let x_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-22.0, 22.0), Vec2::splat(26.0));
         let xr = ui.interact(x_rect, Id::new(("dismiss", it.id)), Sense::click());
-        if resp.hovered() || xr.hovered() {
-            ui.painter().circle_filled(x_rect.center(), 13.0, if xr.hovered() { p.primary_container } else { p.container_high });
-            ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "\u{E711}", icon_font(10.0), p.on_variant);
+        if (resp.hovered() || xr.hovered()) && leave.is_none() {
+            painter.circle_filled(x_rect.center(), 13.0, if xr.hovered() { p.primary_container } else { p.container_high });
+            painter.text(x_rect.center(), Align2::CENTER_CENTER, "\u{E711}", icon_font(10.0), p.on_variant);
         }
-        if xr.clicked() {
-            dismiss.push(it.id);
-        } else if resp.clicked() {
+        if xr.clicked() && leave.is_none() {
+            ctx.data_mut(|d| d.insert_temp(id.with("leave"), (1.0f32, now_t)));
+        } else if resp.clicked() && leave.is_none() {
             *open_app = Some(app.to_owned());
         }
         if !last {
-            ui.add_space(3.0);
+            ui.add_space(3.0 * (1.0 - ease_c));
         }
     }
+    ctx.data_mut(|d| match held_now {
+        Some(h) => {
+            d.insert_temp(group.with("held"), h);
+        }
+        None => d.remove::<(usize, f32)>(group.with("held")),
+    });
 }
 
 
@@ -1910,6 +2310,7 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             Extra::Command(t, _, g) => ("Commands", t.to_string(), "Monet".to_owned(), *g),
             Extra::Setting(t, _, g) => ("Settings", t.to_string(), "Windows Settings".to_owned(), *g),
             Extra::File(n, _) => ("Recent files", n.clone(), "Opened recently".to_owned(), if n.contains('.') { '\u{E8A5}' } else { '\u{E8B7}' }),
+            Extra::Snippet(k, t) => ("Snippets", t.clone(), format!(";{k}  \u{00B7}  Enter to copy"), '\u{E70F}'),
             Extra::Link(t, url, g) => ("Quicklinks", t.clone(), url.split('/').nth(2).unwrap_or("").to_owned(), *g),
             Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
             Extra::Calc(..) => unreachable!(),
@@ -1945,7 +2346,7 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
         ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y - 9.0), Align2::LEFT_CENTER, clip(&title, 70), crate::shade::medium(14.5), p.on_surface);
         ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y + 11.0), Align2::LEFT_CENTER, sub, crate::shade::text(12.0), p.on_variant);
         let end = match e {
-            Extra::Clip(..) => "\u{E8C8}",
+            Extra::Clip(..) | Extra::Snippet(..) => "\u{E8C8}",
             Extra::Window(..) => "\u{E8A7}",
             Extra::Command(..) => "\u{E768}",
             _ => "\u{E8A7}",
@@ -1963,7 +2364,8 @@ fn ago(d: Duration) -> String {
     match d.as_secs() {
         0..60 => "just now".to_owned(),
         s @ 60..3600 => format!("{} min ago", s / 60),
-        s => format!("{} h ago", s / 3600),
+        s @ 3600..172_800 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86_400),
     }
 }
 
@@ -2013,6 +2415,11 @@ fn date_text() -> String {
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     format!("{}, {} {}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12])
+}
+
+/// "21:05", for snippets.
+pub fn clock_now() -> String {
+    clock_text()
 }
 
 fn clock_text() -> String {

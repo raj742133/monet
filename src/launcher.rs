@@ -84,6 +84,8 @@ pub enum Extra {
     Web(String),
     /// A quicklink: title, address, Segoe glyph.
     Link(String, String, char),
+    /// A text snippet: key and the text it expands to.
+    Snippet(String, String),
     /// An open window: handle, title, app name, the app's exe (for its icon).
     Window(isize, String, String, PathBuf),
     /// Copied text from the clipboard history, and how long ago.
@@ -103,6 +105,7 @@ pub enum Command {
     Screenshot,
     Style,
     ClearClipboard,
+    EditSnippets,
 }
 
 /// Launcher views, as filter chips under the search bar.
@@ -112,11 +115,13 @@ pub enum Mode {
     All,
     Windows,
     Clipboard,
+    Emoji,
 }
 
-pub const MODES: [(Mode, &str, char); 3] = [(Mode::All, "All", '\u{E71D}'), (Mode::Windows, "Windows", '\u{E737}'), (Mode::Clipboard, "Clipboard", '\u{E77F}')];
+pub const MODES: [(Mode, &str, char); 4] = [(Mode::All, "All", '\u{E71D}'), (Mode::Windows, "Windows", '\u{E737}'), (Mode::Clipboard, "Clipboard", '\u{E77F}'), (Mode::Emoji, "Emoji", '\u{E76E}')];
 
-const COMMANDS: [(&str, &str, Command, char); 9] = [
+const COMMANDS: [(&str, &str, Command, char); 10] = [
+    ("snippets edit text expand", "Edit snippets", Command::EditSnippets, '\u{E70F}'),
     ("lock screen", "Lock", Command::Lock, '\u{E72E}'),
     ("shut down shutdown power off restart reboot sleep sign out log off", "Power options", Command::Power, '\u{E7E8}'),
     ("dark mode light mode theme", "Switch dark mode", Command::DarkMode, '\u{E793}'),
@@ -135,6 +140,8 @@ pub struct Sources<'a> {
     pub windows: &'a [(isize, String, String, PathBuf)],
     /// Text and age label, newest first.
     pub clips: &'a [(String, String)],
+    /// Snippet key and text.
+    pub snippets: &'a [(String, String)],
 }
 
 /// Everything the launcher lists for a query in a view (apps aside).
@@ -147,10 +154,15 @@ pub fn suggestions(query: &str, mode: Mode, src: &Sources) -> Vec<Extra> {
             .filter(|w| q.is_empty() || w.1.to_lowercase().contains(&q) || w.2.to_lowercase().contains(&q))
             .map(|w| Extra::Window(w.0, w.1.clone(), w.2.clone(), w.3.clone()))
             .collect(),
+        Mode::Emoji => Vec::new(),
         Mode::Clipboard => src.clips.iter().filter(|c| q.is_empty() || c.0.to_lowercase().contains(&q)).map(|c| Extra::Clip(c.0.clone(), c.1.clone())).collect(),
         Mode::All => {
             if q.is_empty() {
                 return Vec::new();
+            }
+            // ";key" lists snippets.
+            if let Some(key) = q.strip_prefix(';') {
+                return src.snippets.iter().filter(|s| s.0.to_lowercase().starts_with(key)).map(|s| Extra::Snippet(s.0.clone(), s.1.clone())).collect();
             }
             let mut out = extras(query, src.recent);
             if matches!(out.first(), Some(Extra::Calc(..))) {
@@ -455,7 +467,9 @@ mod tests {
     fn views() {
         let wins = vec![(1isize, "Inbox - Mail".to_owned(), "Outlook".to_owned(), PathBuf::from("o.exe"))];
         let clips = vec![("hello world".to_owned(), "now".to_owned())];
-        let src = Sources { recent: &[], windows: &wins, clips: &clips };
+        let snips = vec![("shrug".to_owned(), "¯\\_(ツ)_/¯".to_owned())];
+        let src = Sources { recent: &[], windows: &wins, clips: &clips, snippets: &snips };
+        assert!(matches!(&suggestions(";sh", Mode::All, &src)[0], Extra::Snippet(k, _) if k == "shrug"));
         assert!(matches!(suggestions("", Mode::Windows, &src)[0], Extra::Window(1, ..)));
         assert!(matches!(suggestions("hello", Mode::Clipboard, &src)[0], Extra::Clip(..)));
         assert!(suggestions("", Mode::All, &src).is_empty());
