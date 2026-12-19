@@ -144,12 +144,17 @@ impl Watch {
         // Partials that vanished: done if their final file is there.
         let gone: Vec<PathBuf> = self.seen.keys().filter(|p| !p.exists()).cloned().collect();
         for p in gone {
-            self.seen.remove(&p);
-            let name = final_name(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+            let last_size = self.seen.remove(&p).map_or(0, |e| e.0);
+            let raw = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = final_name(&raw);
             let target = p.with_file_name(&name);
             if target.exists() && target != p {
                 done.push((name, target));
-            } else if let Some(f) = recent(1).into_iter().find(|f| f.modified.elapsed().unwrap_or_default() < Duration::from_secs(15)) {
+            } else if let Some(f) = recent(1).into_iter().find(|f| {
+                // Only Chrome's unnamed partials, and only a file at least as
+                // big as the partial was: a cancelled download is not "done".
+                raw.starts_with("Unconfirmed") && f.size >= last_size && f.modified.elapsed().unwrap_or_default() < Duration::from_secs(15)
+            }) {
                 // Chrome's "Unconfirmed 123.crdownload" gets its real name at the end.
                 done.push((f.name, f.path));
             }

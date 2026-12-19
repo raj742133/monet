@@ -382,17 +382,38 @@ fn format_number(v: f64) -> String {
 /// Evaluates arithmetic: + - * / % ^, parentheses, decimals, unary minus,
 /// x as times. Only for input that is clearly a sum, not a single number.
 pub fn calc(src: &str) -> Option<f64> {
-    let s: Vec<char> = src.chars().filter(|c| !c.is_whitespace() && *c != ',').map(|c| if c == 'x' || c == '×' { '*' } else if c == '÷' { '/' } else { c }).collect();
-    if s.is_empty() || !s.iter().all(|c| c.is_ascii_digit() || "+-*/%^().".contains(*c)) {
+    let raw: Vec<char> = src.to_lowercase().replace('π', "pi").chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
+    // "3 x 4" multiplies; the x in "exp" is a letter.
+    let s: Vec<char> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| match c {
+            '×' => '*',
+            '÷' => '/',
+            'x' if i > 0 && (raw[i - 1].is_ascii_digit() || raw[i - 1] == ')') => '*',
+            c => c,
+        })
+        .collect();
+    if s.is_empty() || !s.iter().all(|c| c.is_ascii_alphanumeric() || "+-*/%^().".contains(*c)) {
         return None;
     }
-    if !s.iter().skip(1).any(|c| "+-*/%^".contains(*c)) || !s.iter().any(|c| c.is_ascii_digit()) {
+    // Words must all be known functions or constants ("chrome" is an app).
+    let text: String = s.iter().collect();
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
+    if !words.iter().all(|w| FUNCS.contains(w) || CONSTS.contains(w)) {
+        return None;
+    }
+    let has_func = words.iter().any(|w| FUNCS.contains(w));
+    if !has_func && (!s.iter().skip(1).any(|c| "+-*/%^".contains(*c)) || !s.iter().any(|c| c.is_ascii_digit() || c.is_ascii_alphabetic())) {
         return None;
     }
     let mut p = Calc { s, i: 0 };
     let v = p.sum()?;
     (p.i == p.s.len() && v.is_finite()).then_some(v)
 }
+
+const FUNCS: [&str; 9] = ["sqrt", "sin", "cos", "tan", "log", "ln", "abs", "round", "exp"];
+const CONSTS: [&str; 2] = ["pi", "e"];
 
 struct Calc {
     s: Vec<char>,
@@ -450,6 +471,34 @@ impl Calc {
                 (self.peek() == Some(')')).then(|| self.i += 1)?;
                 Some(v)
             }
+            c if c.is_ascii_alphabetic() => {
+                let start = self.i;
+                while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    self.i += 1;
+                }
+                let word: String = self.s[start..self.i].iter().collect();
+                match word.as_str() {
+                    "pi" => Some(std::f64::consts::PI),
+                    "e" => Some(std::f64::consts::E),
+                    f => {
+                        // A function takes a bracketed argument (degrees for trig).
+                        (self.peek() == Some('(')).then_some(())?;
+                        let x = self.unary()?;
+                        Some(match f {
+                            "sqrt" => x.sqrt(),
+                            "sin" => x.to_radians().sin(),
+                            "cos" => x.to_radians().cos(),
+                            "tan" => x.to_radians().tan(),
+                            "log" => x.log10(),
+                            "ln" => x.ln(),
+                            "abs" => x.abs(),
+                            "round" => x.round(),
+                            "exp" => x.exp(),
+                            _ => return None,
+                        })
+                    }
+                }
+            }
             _ => {
                 let start = self.i;
                 while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
@@ -477,6 +526,14 @@ mod tests {
         assert_eq!(calc("chrome"), None);
         assert_eq!(calc("1/0"), None);
         assert_eq!(calc("2+"), None);
+        assert_eq!(calc("20 + sqrt(16)"), Some(24.0));
+        assert_eq!(calc("sqrt(16)"), Some(4.0));
+        assert_eq!(calc("2*pi").map(|v| (v * 100.0).round()), Some(628.0));
+        assert_eq!(calc("sin(90)"), Some(1.0));
+        assert_eq!(calc("abs(-3)*2"), Some(6.0));
+        assert_eq!(calc("sqrt(-1)"), None);
+        assert_eq!(calc("exp"), None);
+        assert_eq!(calc("explorer"), None);
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(web_url("rust egui & co"), "https://www.google.com/search?q=rust+egui+%26+co");
     }

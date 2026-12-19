@@ -43,6 +43,22 @@ pub fn search(query: &str) -> Vec<Track> {
     }
 }
 
+/// A YouTube Music radio (the "up next" mix) for a track, the track itself
+/// left out.
+pub fn radio(id: &str) -> Vec<Track> {
+    let Some(rt) = runtime() else { return Vec::new() };
+    match rt.block_on(async { tokio::time::timeout(TIMEOUT, client().query().music_radio_track(id)).await }) {
+        Ok(Ok(found)) => found
+            .items
+            .into_iter()
+            .filter(|t| t.id != id)
+            .take(25)
+            .map(|t| Track { artist: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), title: t.name, id: t.id })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The audio stream's URL and the user agent of the client that obtained it
 /// (googlevideo answers 403 to any other).
 pub fn stream(id: &str) -> Option<(String, String)> {
@@ -195,4 +211,15 @@ fn download_with_ytdlp(id: &str, dir: &std::path::Path) -> Option<std::path::Pat
         .status()
         .ok()?;
     (status.success() && out.metadata().is_ok_and(|m| m.len() > 10_000)).then_some(out)
+}
+
+#[cfg(test)]
+mod radio_tests {
+    #[test]
+    #[ignore = "network: asks YouTube Music for a radio"]
+    fn probe_radio() {
+        let r = super::radio("4D7u5KF7SP8");
+        println!("{} tracks: {:?}", r.len(), r.iter().take(3).map(|t| &t.title).collect::<Vec<_>>());
+        assert!(r.len() > 5);
+    }
 }

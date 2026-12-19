@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub const DOCK_H: f32 = 118.0;
+/// Transparent, click-through room above the bar for its menus.
+const MENU_ROOM: f32 = 300.0;
 pub const DOCK_MAX_W: f32 = 1100.0;
 const ICON: f32 = 46.0;
 const SLOT: f32 = 58.0;
@@ -114,6 +116,7 @@ pub struct App {
     dock_styled: bool,
     hud: Option<(u8, f32, Instant)>,
     last_sys: Option<(f32, bool, Option<f32>, bool)>,
+    started: Instant,
     usage: HashMap<String, u32>,
     clips: crate::clipboard::History,
     power_open: bool,
@@ -136,6 +139,10 @@ struct Launcher {
     mode: crate::launcher::Mode,
     /// The window in front when the launcher opened (for snapping).
     prev_fg: Option<isize>,
+    /// Read when the launcher opens, not every frame.
+    snippets: Vec<(String, String)>,
+    clips: Vec<(String, String)>,
+    clips_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +181,8 @@ struct Island {
     caps_seen: bool,
     wheel_at: Instant,
     expanded: bool,
+    /// The search field has focus (read inside the island viewport).
+    typing: bool,
     left_at: Option<Instant>,
     query: String,
     sent_query: String,
@@ -231,7 +240,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), left_at: None, query: String::new(), sent_query: String::new(), results_open: false },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -268,6 +277,7 @@ impl App {
             dock_styled: false,
             hud: None,
             last_sys: None,
+            started: Instant::now(),
             usage: load_usage(),
             clips: crate::clipboard::History::start(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
@@ -425,6 +435,9 @@ impl eframe::App for App {
             if since.elapsed() > Duration::from_millis(150) && !self.panel_open {
                 self.panel_closed_at = Instant::now() - Duration::from_secs(10);
                 self.toggle_panel();
+                // Fire once per visit: the pointer must leave the corner
+                // before it can open the shade again.
+                self.corner_since = Some(Instant::now() + Duration::from_secs(86_400));
             }
         } else {
             self.corner_since = None;
@@ -458,6 +471,9 @@ fn save_usage(u: &HashMap<String, u32>) {
     if let Some(p) = usage_path()
         && let Ok(t) = serde_json::to_string(u)
     {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         let _ = std::fs::write(p, t);
     }
 }
@@ -474,6 +490,9 @@ fn save_tray(t: &[PathBuf]) {
     if let Some(p) = tray_path()
         && let Ok(s) = serde_json::to_string(t)
     {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         let _ = std::fs::write(p, s);
     }
 }
@@ -567,6 +586,11 @@ impl App {
         }
         // Clicks fall through the dock window except on the bar itself.
         let passthrough = !(over || popup);
+        // The pointer can jump away without a repaint near the dock: keep
+        // checking until clicks fall through again.
+        if !passthrough {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if passthrough != self.dock_passthrough {
             self.dock_passthrough = passthrough;
             ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(passthrough));
@@ -574,7 +598,7 @@ impl App {
 
         let ease = shown * shown * (3.0 - 2.0 * shown);
         let y = sh - DOCK_H - 4.0 + (1.0 - ease) * (DOCK_H + 10.0);
-        place(ctx, "dock", Pos2::new((sw - width) / 2.0, y), Some(Vec2::new(width, DOCK_H)));
+        place(ctx, "dock", Pos2::new((sw - width) / 2.0, y - MENU_ROOM), Some(Vec2::new(width, DOCK_H + MENU_ROOM)));
 
         let mut activate: Option<usize> = None;
         let mut preview_open: Option<(PathBuf, f32)> = None;
@@ -596,7 +620,33 @@ impl App {
             ui.painter().rect_stroke(bar, CornerRadius::same((bar.height() / 2.0) as u8), Stroke::new(1.0, p.outline_variant.gamma_multiply(0.6)), egui::StrokeKind::Inside);
 
             let pointer = if self.dock_hover { ui.input(|i| i.pointer.hover_pos()) } else { None };
-            let start_x = bar.left() + 14.0;
+            let lo = bar.left() + 8.0;
+            let hi = bar.right() - 8.0 - STATUS_W - 6.0;
+            // Many apps: shrink every slot so the row still fits the bar.
+            let fit = ((hi - lo - 12.0) / (SLOT * (slots - 1) as f32)).min(1.0);
+            let slot_w = SLOT * fit;
+            let start_x = if fit < 1.0 { lo + 6.0 } else { bar.left() + 14.0 };
+            // Magnified icons push their neighbours aside (as in macOS)
+            // instead of growing over them; the row stays inside the bar.
+            let scales: Vec<f32> = (0..slots - 1)
+                .map(|i| {
+                    let base = start_x + (i as f32 + 0.5) * slot_w;
+                    let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - base).abs() / (slot_w * 2.2))).max(0.0));
+                    crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST)
+                })
+                .collect();
+            let widths: Vec<f32> = scales.iter().map(|s| slot_w * (1.0 + (s - 1.0) * 0.75)).collect();
+            let grown: f32 = widths.iter().sum::<f32>() - slot_w * scales.len() as f32;
+            let mut x0 = (start_x - grown / 2.0).max(lo);
+            let total: f32 = widths.iter().sum();
+            if x0 + total > hi {
+                x0 = (hi - total).max(lo);
+            }
+            let centres: Vec<f32> = widths.iter().scan(x0, |x, w| {
+                let c = *x + w / 2.0;
+                *x += w;
+                Some(c)
+            }).collect();
             for i in 0..slots {
                 if i == slots - 1 {
                     let pill = Rect::from_min_max(Pos2::new(bar.right() - 8.0 - STATUS_W, bar.top() + 8.0), Pos2::new(bar.right() - 8.0, bar.bottom() - 8.0));
@@ -605,12 +655,11 @@ impl App {
                     }
                     continue;
                 }
-                let cx = start_x + (i as f32 + 0.5) * SLOT;
+                let cx = centres[i];
+                let scale = scales[i];
                 if i == slots - 2 {
                     // The Downloads stack: the newest files fanned in a tile.
-                    let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - cx).abs() / (SLOT * 2.2))).max(0.0));
-                    let scale = crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST);
-                    let size = ICON * scale;
+                    let size = ICON * scale * fit;
                     let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
                     let resp = ui.interact(rect, Id::new("stack"), Sense::click());
                     let on = self.stack_open.is_some();
@@ -640,9 +689,7 @@ impl App {
                     tooltip(ui, &p, rect, resp.hovered() && !on, "Downloads");
                     continue;
                 }
-                let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - cx).abs() / (SLOT * 2.2))).max(0.0));
-                let scale = crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST);
-                let size = ICON * scale;
+                let size = ICON * scale * fit;
                 let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
                 let id = Id::new(("slot", i));
                 let resp = ui.interact(rect, id, Sense::click());
@@ -753,7 +800,11 @@ impl App {
             self.downloads = crate::downloads::recent(12);
             self.preview = None;
         }
-        if let Some(pv) = preview_open {
+        // A context menu replaces the window previews.
+        if egui::Popup::is_any_open(ctx) {
+            self.preview = None;
+            self.preview_rest = None;
+        } else if let Some(pv) = preview_open {
             self.preview = Some(pv);
             self.preview_seen = Instant::now();
         }
@@ -805,6 +856,7 @@ impl App {
         if self.panel_open {
             self.launcher.open = false;
             self.power_open = false;
+            self.power_armed = None;
             self.settings_open = false;
             self.mixer_open = false;
         } else {
@@ -908,7 +960,9 @@ impl App {
         };
         let collapsed_w = collapsed_w + dots * 14.0;
         let results = self.island.results_open && self.island.tab == Tab::Media;
-        let (full_w, full_h) = (460.0, if results { 440.0 } else { 236.0 });
+        // Our own player lists what plays next under the search field.
+        let up_next = if self.island.tab == Tab::Media && now.own { now.up_next.len().min(3) } else { 0 };
+        let (full_w, full_h) = (460.0, if results { 440.0 } else if up_next > 0 { 236.0 + 30.0 + up_next as f32 * 44.0 } else { 236.0 });
         let t = crate::motion::spring(ctx, Id::new("island_t"), if expanded { 1.0 } else { 0.0 }, crate::motion::DEFAULT).max(0.0);
         let ease = t.min(1.0);
         let w = collapsed_w + (full_w - collapsed_w) * t;
@@ -941,6 +995,8 @@ impl App {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet island");
             let ctx = &ctx;
+            // Focus lives in this viewport's memory, not the dock's.
+            island.typing = ctx.memory(|m| m.focused().is_some());
             place(ctx, "island", Pos2::new((sw - w) / 2.0, 6.0), Some(Vec2::new(w, h)));
             if covers.0 != now.cover_id {
                 covers.1 = now
@@ -1205,6 +1261,8 @@ impl App {
         }
         self.launcher.recent = crate::launcher::recent_files();
         self.launcher.prev_fg = shell::foreground_app();
+        self.launcher.snippets = crate::emoji::snippets::all();
+        self.launcher.clips_at = None;
         self.launcher.open = true;
         self.launcher.opened_at = Some(Instant::now());
         self.launcher.was_focused = false;
@@ -1544,10 +1602,11 @@ impl App {
         let p = self.pal();
         let (sw, sh) = screen(ctx);
         let ppp = ctx.pixels_per_point().max(0.5);
-        let n = entry.windows.len().min(5);
+        // As many cards as fit the screen (at high scaling fewer do).
+        let n = entry.windows.len().min(5).min((((sw - 38.0) / 242.0) as usize).max(1));
         let (card_w, thumb_h) = (232.0, 136.0);
         let (w, h) = (n as f32 * (card_w + 10.0) + 22.0, thumb_h + 70.0);
-        let x = (anchor - w / 2.0).clamp(8.0, sw - w - 8.0);
+        let x = (anchor - w / 2.0).clamp(8.0, (sw - w - 8.0).max(8.0));
         let y = sh - DOCK_H - h + 14.0;
         // Close once the pointer has left both the icon and the previews for a moment.
         let (cx, cy) = shell::cursor();
@@ -1675,8 +1734,13 @@ impl App {
         let mut icon_loader = self.icon_loader.take();
         let mut mode = self.launcher.mode;
         let wins: Vec<(isize, String, String, PathBuf)> = self.entries.iter().flat_map(|e| e.windows.iter().map(move |w| (w.hwnd, w.title.clone(), e.name.clone(), e.exe.clone()))).collect();
-        let clips: Vec<(String, String)> = self.clips.items().into_iter().map(|c| (c.text, ago(c.at.elapsed()))).collect();
-        let snippets = crate::emoji::snippets::all();
+        // Clipboard history refreshes once a second while open.
+        if self.launcher.clips_at.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.launcher.clips = self.clips.items().into_iter().map(|c| (c.text, ago(c.at.elapsed()))).collect();
+            self.launcher.clips_at = Some(Instant::now());
+        }
+        let clips = std::mem::take(&mut self.launcher.clips);
+        let snippets = std::mem::take(&mut self.launcher.snippets);
         let mut emoji_pick: Option<&'static str> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-launcher"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
@@ -1733,6 +1797,10 @@ impl App {
             let flat: Vec<&crate::launcher::AppItem> = sections.iter().flat_map(|s| s.1.iter()).collect();
             let cols = 6usize;
             let count = flat.len();
+            // The list can shrink without typing (a window closes, a clip
+            // arrives): keep the selection on a real row.
+            let rows = if emoji_mode { emojis.len() } else if list_mode { extras.len() } else { count.max(extras.len().min(1)) };
+            selected = selected.min(rows.saturating_sub(1));
             let key = |k| ctx.input(|i| i.key_pressed(k));
             const ECOLS: usize = 10;
             if emoji_mode {
@@ -1944,7 +2012,15 @@ impl App {
                         ui.add_space(6.0);
                     }
                     if !rest.is_empty() {
-                        extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query, &mut icon_loader, list_mode.then_some(selected));
+                        // With no app to open, Enter runs the first row: show it.
+                        let target = if list_mode {
+                            Some(selected)
+                        } else if count == 0 && !matches!(extras.first(), Some(crate::launcher::Extra::Calc(..))) {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query, &mut icon_loader, target);
                     }
                     if count == 0 && extras.is_empty() && !emoji_mode {
                         let (glyph, title, sub) = match mode {
@@ -2046,6 +2122,8 @@ impl App {
         self.launcher.query = query;
         self.launcher.mode = mode;
         self.launcher.selected = selected;
+        self.launcher.clips = clips;
+        self.launcher.snippets = snippets;
         self.launcher.was_focused = was_focused;
         self.icon_loader = icon_loader;
         if let Some(path) = launch {
@@ -2069,6 +2147,7 @@ impl App {
         }
         if power {
             close = true;
+            self.power_armed = None;
             self.power_open = true;
             self.panel_closed_at = Instant::now() - Duration::from_secs(10);
             if !self.panel_open {
@@ -2128,7 +2207,7 @@ impl App {
         let mut power_armed = self.power_armed;
         let mut power_run: Option<shell::Power> = None;
         let mut mixer_open = self.mixer_open;
-        if mixer_open && (self.mix_read.elapsed() > Duration::from_millis(1500) || self.mix_apps.is_empty()) && !ctx.input(|i| i.pointer.any_down()) {
+        if mixer_open && self.mix_read.elapsed() > Duration::from_millis(1500) && !ctx.input(|i| i.pointer.any_down()) {
             self.mix_apps = crate::mixer::apps();
             self.mix_read = Instant::now();
         }
@@ -2381,8 +2460,10 @@ impl App {
     fn watch_system(&mut self) {
         let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
         let now = (st.volume, st.muted, st.brightness, st.charging);
+        // The worker's first reading is not a change the user made.
         if let Some(last) = self.last_sys
             && last != now
+            && self.started.elapsed() > Duration::from_secs(4)
         {
             if (last.0 - now.0).abs() > 0.001 || last.1 != now.1 {
                 self.hud = Some((0, if st.muted { 0.0 } else { st.volume }, Instant::now()));
@@ -2621,7 +2702,7 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             Extra::Command(t, _, g) => ("Commands", t.to_string(), "Monet".to_owned(), *g),
             Extra::Setting(t, _, g) => ("Settings", t.to_string(), "Windows Settings".to_owned(), *g),
             Extra::File(n, _) => ("Recent files", n.clone(), "Opened recently".to_owned(), if n.contains('.') { '\u{E8A5}' } else { '\u{E8B7}' }),
-            Extra::Snippet(k, t) => ("Snippets", t.clone(), format!(";{k}  \u{00B7}  Enter to copy"), '\u{E70F}'),
+            Extra::Snippet(k, t) => ("Snippets", t.split_whitespace().collect::<Vec<_>>().join(" "), format!(";{k}  \u{00B7}  Enter to copy"), '\u{E70F}'),
             Extra::Link(t, url, g) => ("Quicklinks", t.clone(), url.split('/').nth(2).unwrap_or("").to_owned(), *g),
             Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
             Extra::Calc(..) => unreachable!(),
@@ -2681,6 +2762,8 @@ fn ago(d: Duration) -> String {
 }
 
 fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {
+    // No tooltips over an open menu.
+    let show = show && !egui::Popup::is_any_open(ui.ctx());
     let t = ui.ctx().animate_bool_with_time(Id::new(("tip", text)), show, 0.12);
     if t <= 0.0 {
         return;
@@ -2706,7 +2789,7 @@ impl App {
 
 impl Island {
     fn query_focused(&self, ctx: &egui::Context) -> bool {
-        ctx.memory(|m| m.focused().is_some()) && !self.query.is_empty()
+        self.typing && !self.query.is_empty()
     }
 }
 

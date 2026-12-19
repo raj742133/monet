@@ -34,6 +34,19 @@ pub struct NowPlaying {
     pub position: f32,
     pub duration: f32,
     pub read_at: Option<std::time::Instant>,
+    /// Our own player only: shuffle, repeat and the next tracks.
+    pub own: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub up_next: Vec<Track>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
 }
 
 impl NowPlaying {
@@ -59,6 +72,10 @@ pub enum Cmd {
     Seek(f32),
     Search(String),
     Play(Vec<Track>, usize),
+    ToggleShuffle,
+    CycleRepeat,
+    /// Jump to the n-th track of "up next".
+    PlayNext(usize),
 }
 
 pub struct Media {
@@ -85,6 +102,45 @@ struct Own {
     player: MediaPlayer,
     queue: Vec<Track>,
     index: usize,
+    shuffle: bool,
+    repeat: Repeat,
+    /// Track ids in the order they were queued, to undo a shuffle.
+    order: Vec<String>,
+    /// A radio was asked for the queue's current tail.
+    radio_for: Option<String>,
+}
+
+impl Own {
+    /// Where to go after the current track, honouring repeat.
+    fn next_index(&self) -> Option<usize> {
+        if self.index + 1 < self.queue.len() {
+            Some(self.index + 1)
+        } else if self.repeat == Repeat::All && !self.queue.is_empty() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Shuffles what is still to play (the played part stays put).
+    fn shuffle_rest(&mut self) {
+        let start = (self.index + 1).min(self.queue.len());
+        let rest = &mut self.queue[start..];
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1;
+        for i in (1..rest.len()).rev() {
+            // xorshift: plenty for a playlist.
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            rest.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+    }
+
+    fn unshuffle_rest(&mut self) {
+        let start = (self.index + 1).min(self.queue.len());
+        let order = &self.order;
+        self.queue[start..].sort_by_key(|t| order.iter().position(|id| id == &t.id).unwrap_or(usize::MAX));
+    }
 }
 
 fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
@@ -124,6 +180,8 @@ fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
 }
 
 fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mutex<Search>>, wake: impl Fn() + Send + Sync + 'static) {
+    // Radio fetches run on their own thread and report back here.
+    let (radio_tx, radio_rx) = mpsc::channel::<(String, Vec<Track>)>();
     // SAFETY: first COM initialisation on this thread.
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -175,7 +233,12 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                         }
                         Ok(())
                     }));
-                    let mut o = Own { player, queue, index };
+                    let order = queue.iter().map(|t| t.id.clone()).collect();
+                    let (shuffle, repeat) = own.as_ref().map_or((false, Repeat::Off), |o| (o.shuffle, o.repeat));
+                    let mut o = Own { player, queue, index, shuffle, repeat, order, radio_for: None };
+                    if o.shuffle {
+                        o.shuffle_rest();
+                    }
                     if open(&mut o, &now) {
                         own = Some(o);
                     }
@@ -190,10 +253,33 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                     let _ = s.TryTogglePlayPauseAsync();
                 }
             }
+            Ok(Cmd::ToggleShuffle) => {
+                if let Some(o) = &mut own {
+                    o.shuffle = !o.shuffle;
+                    if o.shuffle { o.shuffle_rest() } else { o.unshuffle_rest() }
+                }
+            }
+            Ok(Cmd::CycleRepeat) => {
+                if let Some(o) = &mut own {
+                    o.repeat = match o.repeat {
+                        Repeat::Off => Repeat::All,
+                        Repeat::All => Repeat::One,
+                        Repeat::One => Repeat::Off,
+                    };
+                }
+            }
+            Ok(Cmd::PlayNext(n)) => {
+                if let Some(o) = &mut own
+                    && o.index + 1 + n < o.queue.len()
+                {
+                    o.index += 1 + n;
+                    open(o, &now);
+                }
+            }
             Ok(Cmd::Next) => {
                 if let Some(o) = &mut own {
-                    if o.index + 1 < o.queue.len() {
-                        o.index += 1;
+                    if let Some(i) = o.next_index() {
+                        o.index = i;
                         open(o, &now);
                     }
                 } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
@@ -202,8 +288,16 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
             }
             Ok(Cmd::Prev) => {
                 if let Some(o) = &mut own {
-                    o.index = o.index.saturating_sub(1);
-                    open(o, &now);
+                    // Past the first seconds, "previous" restarts the track.
+                    let pos = o.player.PlaybackSession().and_then(|s| s.Position()).map_or(0, |t| t.Duration);
+                    if pos > 3 * 10_000_000 {
+                        if let Ok(ps) = o.player.PlaybackSession() {
+                            let _ = ps.SetPosition(windows::Foundation::TimeSpan { Duration: 0 });
+                        }
+                    } else {
+                        o.index = o.index.saturating_sub(1);
+                        open(o, &now);
+                    }
                 } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
                     let _ = s.TrySkipPreviousAsync();
                 }
@@ -226,10 +320,39 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
         }
         if ended.swap(false, std::sync::atomic::Ordering::AcqRel)
             && let Some(o) = &mut own
-            && o.index + 1 < o.queue.len()
         {
-            o.index += 1;
-            open(o, &now);
+            if o.repeat == Repeat::One {
+                open(o, &now);
+            } else if let Some(i) = o.next_index() {
+                o.index = i;
+                open(o, &now);
+            }
+        }
+        // Autoplay: near the end of the queue, fetch a radio for the
+        // current track and keep the music going.
+        if let Some(o) = &mut own
+            && o.repeat == Repeat::Off
+            && o.index + 2 >= o.queue.len()
+            && let Some(cur) = o.queue.get(o.index)
+            && o.radio_for.as_deref() != Some(cur.id.as_str())
+        {
+            o.radio_for = Some(cur.id.clone());
+            let (id, tx) = (cur.id.clone(), radio_tx.clone());
+            let _ = thread::Builder::new().name("monet-radio".into()).spawn(move || {
+                let _ = tx.send((id.clone(), ytm::radio(&id)));
+            });
+        }
+        while let Ok((_, tracks)) = radio_rx.try_recv() {
+            if let Some(o) = &mut own {
+                let mut fresh: Vec<Track> = tracks.into_iter().filter(|t| !o.queue.iter().any(|q| q.id == t.id)).collect();
+                o.order.extend(fresh.iter().map(|t| t.id.clone()));
+                let start = o.queue.len();
+                o.queue.append(&mut fresh);
+                if o.shuffle && o.queue.len() > start {
+                    // Mix the new tracks in with the rest still to play.
+                    o.shuffle_rest();
+                }
+            }
         }
         // Publish state.
         if let Some(o) = &own {
@@ -252,6 +375,10 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 n.position = pos;
                 n.duration = dur;
                 n.read_at = Some(std::time::Instant::now());
+                n.own = true;
+                n.shuffle = o.shuffle;
+                n.repeat = o.repeat;
+                n.up_next = o.queue.iter().skip(o.index + 1).take(5).cloned().collect();
             }
         } else if let Some(session) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
             let props = session.TryGetMediaPropertiesAsync().ok().and_then(|o| o.join().ok());
@@ -273,6 +400,8 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 n.artist = props.as_ref().and_then(|p| p.Artist().ok()).map(|t| t.to_string()).unwrap_or_default();
                 n.playing = playing;
                 n.active = !n.title.is_empty();
+                n.own = false;
+                n.up_next.clear();
                 n.position = pos;
                 n.duration = dur;
                 n.read_at = Some(std::time::Instant::now());

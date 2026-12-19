@@ -282,6 +282,9 @@ pub fn mixer_sheet(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], i
         ui.painter().text(e.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "\u{E995}", icon(28.0), p.on_variant.gamma_multiply(0.6));
         ui.painter().text(e.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "No apps are using sound", text(14.0), p.on_variant);
     }
+    // Many apps scroll instead of running off the panel.
+    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+    let width = ui.available_width() - 12.0;
     for (i, a) in apps.iter().enumerate() {
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
         let ic = Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(20.0));
@@ -309,6 +312,7 @@ pub fn mixer_sheet(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], i
         }
         ui.add_space(8.0);
     }
+    });
     (set, mute, back)
 }
 
@@ -429,8 +433,9 @@ pub fn power_sheet(ui: &mut egui::Ui, p: &Palette, armed: &mut Option<Power>) ->
         let press = spring(ui.ctx(), id.with("p"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, motion::FAST);
         let base = if primary { p.primary_container } else { p.container_high };
         let base_ink = if primary { p.on_primary_container } else { p.on_surface };
-        let fill = mix(base, p.error, a);
-        let ink = mix(base_ink, Color32::WHITE, a);
+        // Armed: the M3 error container pair, readable in light and dark.
+        let fill = mix(base, p.error_container, a);
+        let ink = mix(base_ink, p.on_error_container, a);
         let fill = if resp.hovered() { mix(fill, ink, 0.06) } else { fill };
         ui.painter().rect_filled(rect.shrink(press * 3.0), radius(28.0 - press * 10.0), fill);
         ui.painter().text(rect.left_top() + Vec2::new(22.0, 30.0), Align2::LEFT_CENTER, *glyph, icon(22.0), ink);
@@ -537,6 +542,8 @@ pub fn settings_sheet(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look
     out.back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("st-close")).clicked();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Leave a lane for the scroll bar.
+        ui.set_max_width(ui.available_width() - 12.0);
         section(ui, p, "Colour");
         let dark = p.surface.r() < 128;
         let pick = |seed: material_colors::color::Argb| {

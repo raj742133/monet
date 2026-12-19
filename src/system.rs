@@ -374,7 +374,21 @@ mod brightness {
             let on_ac = crate::system::on_ac();
             Some(f32::from(if on_ac { b[1] } else { b[2] }) / 100.0)
         })
-        .or_else(wmi_read)
+        .or_else(|| {
+            // No laptop panel: WMI runs a PowerShell, so ask it rarely, and
+            // never again once it has failed.
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static CALLS: AtomicU32 = AtomicU32::new(0);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            if n == u32::MAX || n % 12 != 0 {
+                return None;
+            }
+            let r = wmi_read();
+            if r.is_none() {
+                CALLS.store(u32::MAX, Ordering::Relaxed);
+            }
+            r
+        })
     }
 
     pub fn set(v: f32) {

@@ -109,7 +109,10 @@ pub fn tabs(ui: &mut egui::Ui, p: &Palette, r: Rect, tab: &mut Tab) {
         if resp.clicked() {
             *tab = *t;
         }
-        resp.on_hover_text(*label);
+        // The open tab already shows its name.
+        if on < 0.6 {
+            resp.on_hover_text(*label);
+        }
     }
 }
 
@@ -149,6 +152,37 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
             send.push(cmd);
         }
     }
+    // Shuffle and repeat, for our own YouTube Music queue.
+    if now.own {
+        use crate::media::Repeat;
+        let modes = [
+            ("\u{E8B1}", now.shuffle, if now.shuffle { "Shuffle on" } else { "Shuffle off" }, Cmd::ToggleShuffle),
+            (
+                if now.repeat == Repeat::One { "\u{E8ED}" } else { "\u{E8EE}" },
+                now.repeat != Repeat::Off,
+                match now.repeat {
+                    Repeat::Off => "Repeat off  \u{00B7}  autoplay continues with similar songs",
+                    Repeat::All => "Repeat queue",
+                    Repeat::One => "Repeat this song",
+                },
+                Cmd::CycleRepeat,
+            ),
+        ];
+        for (k, (glyph, on, tip, cmd)) in modes.into_iter().enumerate() {
+            let c = Pos2::new(tx + 186.0 + k as f32 * 42.0, y);
+            let id = Id::new(("mode", k));
+            let rect = Rect::from_center_size(c, Vec2::new(34.0, 32.0));
+            let resp = ui.interact(rect, id, Sense::click());
+            let onf = spring(&ctx, id.with("on"), if on { 1.0 } else { 0.0 }, motion::FAST);
+            let fill = mix(if resp.hovered() { Color32::from_gray(58) } else { DIM }, p.secondary_container, onf);
+            ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+            ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon(14.0), mix(GREY, p.on_secondary_container, onf));
+            if resp.clicked() {
+                send.push(cmd);
+            }
+            resp.on_hover_text(tip);
+        }
+    }
     // Progress.
     if now.active && now.duration > 0.0 {
         let ly = art.bottom() + 16.0;
@@ -172,6 +206,22 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
         Vec2::new(field.width() - 44.0, field.height()),
         egui::TextEdit::singleline(query).hint_text("Search YouTube Music").frame(egui::Frame::NONE).font(text(13.5)).text_color(WHITE).vertical_align(egui::Align::Center),
     );
+    if !results_open && now.own && !now.up_next.is_empty() {
+        let top = field.bottom() + 12.0;
+        ui.painter().text(Pos2::new(r.left() + 4.0, top + 8.0), Align2::LEFT_CENTER, "Up next", medium(12.5), GREY);
+        for (i, t) in now.up_next.iter().take(3).enumerate() {
+            let rect = Rect::from_min_size(Pos2::new(r.left() - 4.0, top + 22.0 + i as f32 * 44.0), Vec2::new(r.width() + 8.0, 42.0));
+            let resp = ui.interact(rect, Id::new(("up-next", i)), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(14), Color32::from_gray(34));
+            }
+            ui.painter().text(rect.left_top() + Vec2::new(12.0, 5.0), Align2::LEFT_TOP, clip(&t.title, 44), text(13.5), WHITE);
+            ui.painter().text(rect.left_top() + Vec2::new(12.0, 23.0), Align2::LEFT_TOP, clip(&t.artist, 50), text(11.5), GREY);
+            if resp.clicked() {
+                send.push(Cmd::PlayNext(i));
+            }
+        }
+    }
     if results_open {
         let list = Rect::from_min_max(Pos2::new(r.left() - 4.0, field.bottom() + 8.0), Pos2::new(r.right() + 4.0, r.bottom()));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));

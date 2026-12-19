@@ -401,7 +401,8 @@ pub fn weather_glyph(code: u32) -> &'static str {
         113 => "\u{E706}",                                    // sunny
         116 => "\u{E9C0}",                                    // partly cloudy
         119 | 122 => "\u{E753}",                              // cloudy
-        143 | 248 | 260 => "\u{E9CB}",                        // fog
+        // Segoe's fog glyph (three bars) reads as a menu icon: use a cloud.
+        143 | 248 | 260 => "\u{E753}",                        // fog, haze
         200 | 386 | 389 | 392 | 395 => "\u{E9C6}",            // thunder
         179 | 227 | 230 | 323..=338 | 368 | 371 => "\u{E9C8}", // snow
         _ => "\u{E9C4}",                                      // rain
