@@ -70,3 +70,222 @@ pub fn filter<'a>(items: &'a [AppItem], query: &str) -> Vec<&'a AppItem> {
     hits.sort_by_key(|(rank, i)| (*rank, i.lower.clone()));
     hits.into_iter().map(|(_, i)| i).collect()
 }
+
+/// What the launcher offers besides apps for a typed query.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Extra {
+    /// The expression and its value.
+    Calc(String, String),
+    /// Title, `ms-settings:` page, Segoe glyph.
+    Setting(&'static str, &'static str, char),
+    /// Display name and the shortcut in the Recent folder.
+    File(String, PathBuf),
+    /// Web search for the query.
+    Web(String),
+}
+
+const SETTINGS: [(&str, &str, &str, char); 18] = [
+    ("wifi wi-fi wireless network internet", "Wi-Fi", "ms-settings:network-wifi", '\u{E701}'),
+    ("bluetooth devices pair headphones", "Bluetooth & devices", "ms-settings:bluetooth", '\u{E702}'),
+    ("display brightness resolution screen monitor scale", "Display", "ms-settings:display", '\u{E7F4}'),
+    ("sound audio volume speaker microphone", "Sound", "ms-settings:sound", '\u{E767}'),
+    ("battery power sleep energy", "Power & battery", "ms-settings:powersleep", '\u{E83F}'),
+    ("notifications alerts focus", "Notifications", "ms-settings:notifications", '\u{EA8F}'),
+    ("update windows update upgrade", "Windows Update", "ms-settings:windowsupdate", '\u{E895}'),
+    ("apps installed uninstall programs", "Installed apps", "ms-settings:appsfeatures", '\u{E71D}'),
+    ("storage disk space cleanup drive", "Storage", "ms-settings:storagesense", '\u{EDA2}'),
+    ("wallpaper background personalization", "Background", "ms-settings:personalization-background", '\u{E771}'),
+    ("night light warm eye", "Night light", "ms-settings:nightlight", '\u{E708}'),
+    ("privacy camera permissions location", "Privacy & security", "ms-settings:privacy", '\u{E72E}'),
+    ("mouse touchpad trackpad cursor", "Mouse & touchpad", "ms-settings:devices-touchpad", '\u{E962}'),
+    ("keyboard language input region", "Language & region", "ms-settings:regionlanguage", '\u{E765}'),
+    ("vpn proxy", "VPN", "ms-settings:network-vpn", '\u{E705}'),
+    ("date time clock timezone", "Date & time", "ms-settings:dateandtime", '\u{E823}'),
+    ("hotspot mobile tethering", "Mobile hotspot", "ms-settings:network-mobilehotspot", '\u{E704}'),
+    ("accounts sign-in password user", "Accounts", "ms-settings:accounts", '\u{E77B}'),
+];
+
+/// Recently opened files, newest first (the shortcuts Windows keeps in Recent).
+pub fn recent_files() -> Vec<(String, PathBuf, std::time::SystemTime)> {
+    let Some(base) = std::env::var_os("APPDATA") else { return Vec::new() };
+    let Ok(read) = std::fs::read_dir(Path::new(&base).join(r"Microsoft\Windows\Recent")) else { return Vec::new() };
+    let mut out: Vec<(String, PathBuf, std::time::SystemTime)> = read
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                return None;
+            }
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            let time = e.metadata().ok()?.modified().ok()?;
+            Some((name, path, time))
+        })
+        .collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out.truncate(400);
+    out
+}
+
+/// Calculator, settings, recent files and web search for a query.
+pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) -> Vec<Extra> {
+    let q = query.trim();
+    let mut out = Vec::new();
+    if q.is_empty() {
+        return out;
+    }
+    if let Some(v) = calc(q) {
+        out.push(Extra::Calc(q.to_owned(), format_number(v)));
+        return out;
+    }
+    let lower = q.to_lowercase();
+    if lower.chars().count() >= 2 {
+        for (keys, title, uri, glyph) in SETTINGS {
+            let hit = title.to_lowercase().starts_with(&lower) || keys.split(' ').any(|k| k.starts_with(&lower)) || (lower.len() >= 4 && keys.contains(lower.as_str()));
+            if hit && out.len() < 3 {
+                out.push(Extra::Setting(title, uri, glyph));
+            }
+        }
+        let mut files = 0;
+        for (name, path, _) in recent {
+            if files < 4 && name.to_lowercase().contains(&lower) {
+                out.push(Extra::File(name.clone(), path.clone()));
+                files += 1;
+            }
+        }
+    }
+    out.push(Extra::Web(q.to_owned()));
+    out
+}
+
+/// A Google search address for the query.
+pub fn web_url(q: &str) -> String {
+    let mut s = String::from("https://www.google.com/search?q=");
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => s.push(b as char),
+            b' ' => s.push('+'),
+            _ => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    s
+}
+
+fn format_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.10}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Evaluates arithmetic: + - * / % ^, parentheses, decimals, unary minus,
+/// x as times. Only for input that is clearly a sum, not a single number.
+pub fn calc(src: &str) -> Option<f64> {
+    let s: Vec<char> = src.chars().filter(|c| !c.is_whitespace() && *c != ',').map(|c| if c == 'x' || c == '×' { '*' } else if c == '÷' { '/' } else { c }).collect();
+    if s.is_empty() || !s.iter().all(|c| c.is_ascii_digit() || "+-*/%^().".contains(*c)) {
+        return None;
+    }
+    if !s.iter().skip(1).any(|c| "+-*/%^".contains(*c)) || !s.iter().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut p = Calc { s, i: 0 };
+    let v = p.sum()?;
+    (p.i == p.s.len() && v.is_finite()).then_some(v)
+}
+
+struct Calc {
+    s: Vec<char>,
+    i: usize,
+}
+
+impl Calc {
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+    fn sum(&mut self) -> Option<f64> {
+        let mut v = self.product()?;
+        while let Some(c @ ('+' | '-')) = self.peek() {
+            self.i += 1;
+            let r = self.product()?;
+            v = if c == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    fn product(&mut self) -> Option<f64> {
+        let mut v = self.power()?;
+        while let Some(c @ ('*' | '/' | '%')) = self.peek() {
+            self.i += 1;
+            let r = self.power()?;
+            v = match c {
+                '*' => v * r,
+                '/' => v / r,
+                _ => v % r,
+            };
+        }
+        Some(v)
+    }
+    fn power(&mut self) -> Option<f64> {
+        let base = self.unary()?;
+        if self.peek() == Some('^') {
+            self.i += 1;
+            let e = self.power()?;
+            return Some(base.powf(e));
+        }
+        Some(base)
+    }
+    fn unary(&mut self) -> Option<f64> {
+        match self.peek()? {
+            '-' => {
+                self.i += 1;
+                Some(-self.unary()?)
+            }
+            '+' => {
+                self.i += 1;
+                self.unary()
+            }
+            '(' => {
+                self.i += 1;
+                let v = self.sum()?;
+                (self.peek() == Some(')')).then(|| self.i += 1)?;
+                Some(v)
+            }
+            _ => {
+                let start = self.i;
+                while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                    self.i += 1;
+                }
+                self.s[start..self.i].iter().collect::<String>().parse().ok()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculator() {
+        assert_eq!(calc("2+3*4"), Some(14.0));
+        assert_eq!(calc("(2+3)*4"), Some(20.0));
+        assert_eq!(calc("2^10"), Some(1024.0));
+        assert_eq!(calc("-3+5"), Some(2.0));
+        assert_eq!(calc("1,000 x 3"), Some(3000.0));
+        assert_eq!(calc("10/4"), Some(2.5));
+        assert_eq!(calc("42"), None);
+        assert_eq!(calc("chrome"), None);
+        assert_eq!(calc("1/0"), None);
+        assert_eq!(calc("2+"), None);
+        assert_eq!(format_number(0.1 + 0.2), "0.3");
+        assert_eq!(web_url("rust egui & co"), "https://www.google.com/search?q=rust+egui+%26+co");
+    }
+
+    #[test]
+    fn settings_match() {
+        let e = extras("blue", &[]);
+        assert!(matches!(e[0], Extra::Setting("Bluetooth & devices", _, _)));
+        assert!(matches!(e.last(), Some(Extra::Web(_))));
+        assert!(matches!(extras("12*12", &[])[0], Extra::Calc(_, ref v) if v == "144"));
+    }
+}

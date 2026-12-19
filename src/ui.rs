@@ -100,6 +100,7 @@ struct Launcher {
     selected: usize,
     items: Vec<crate::launcher::AppItem>,
     scanned: bool,
+    recent: Vec<(String, PathBuf, std::time::SystemTime)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -970,6 +971,7 @@ impl App {
             self.launcher.items = crate::launcher::scan();
             self.launcher.scanned = true;
         }
+        self.launcher.recent = crate::launcher::recent_files();
         self.launcher.open = true;
         self.launcher.opened_at = Some(Instant::now());
         self.launcher.was_focused = false;
@@ -984,6 +986,7 @@ impl App {
         let (w, h) = (860.0, 640.0);
         let opened_at = self.launcher.opened_at.unwrap_or_else(Instant::now);
         let mut launch: Option<PathBuf> = None;
+        let mut extra_run: Option<crate::launcher::Extra> = None;
         let mut pin: Option<PathBuf> = None;
         let mut close = false;
         let mut power = false;
@@ -1001,6 +1004,7 @@ impl App {
             .with_position([(sw - w) / 2.0, y]);
         let items = self.launcher.items.clone();
         let usage = self.usage.clone();
+        let recent = std::mem::take(&mut self.launcher.recent);
         let mut query = std::mem::take(&mut self.launcher.query);
         let mut selected = self.launcher.selected;
         let mut was_focused = self.launcher.was_focused;
@@ -1036,6 +1040,8 @@ impl App {
             } else {
                 sections.push(("Results", crate::launcher::filter(&items, &query).into_iter().cloned().collect()));
             }
+            sections.retain(|s| !s.1.is_empty());
+            let extras = crate::launcher::extras(&query, &recent);
             let flat: Vec<&crate::launcher::AppItem> = sections.iter().flat_map(|s| s.1.iter()).collect();
             let cols = 6usize;
             let count = flat.len();
@@ -1052,10 +1058,14 @@ impl App {
             if key(egui::Key::ArrowUp) {
                 selected = selected.saturating_sub(cols);
             }
-            if key(egui::Key::Enter)
-                && let Some(item) = flat.get(selected)
-            {
-                launch = Some(item.path.clone());
+            if key(egui::Key::Enter) {
+                // A sum wins over apps; with no app left, the first suggestion runs.
+                match (extras.first(), flat.get(selected)) {
+                    (Some(e @ crate::launcher::Extra::Calc(..)), _) => extra_run = Some(e.clone()),
+                    (_, Some(item)) => launch = Some(item.path.clone()),
+                    (Some(e), None) => extra_run = Some(e.clone()),
+                    (None, None) => {}
+                }
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
                 let r = ui.max_rect().shrink(8.0);
@@ -1083,6 +1093,11 @@ impl App {
                 let mut g = ui.new_child(egui::UiBuilder::new().max_rect(grid));
                 let cell = Vec2::new(grid.width() / cols as f32, 112.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut g, |ui| {
+                    // A sum answers first; other suggestions follow the apps.
+                    let (calc, rest): (Vec<_>, Vec<_>) = extras.iter().cloned().partition(|e| matches!(e, crate::launcher::Extra::Calc(..)));
+                    if !calc.is_empty() {
+                        extra_rows(ui, &p, grid.width(), &calc, &mut extra_run, &query);
+                    }
                     let mut index = 0usize;
                     for (title, list) in &sections {
                         let (head, _) = ui.allocate_exact_size(Vec2::new(grid.width(), 34.0), Sense::hover());
@@ -1141,13 +1156,38 @@ impl App {
                         index += list.len();
                         ui.add_space(6.0);
                     }
-                    if count == 0 {
+                    if !rest.is_empty() {
+                        extra_rows(ui, &p, grid.width(), &rest, &mut extra_run, &query);
+                    }
+                    if count == 0 && extras.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| ui.label(egui::RichText::new("No apps found").color(p.on_variant).size(15.0)));
                     }
                 });
             });
         });
+        self.launcher.recent = recent;
+        if let Some(e) = extra_run {
+            use crate::launcher::Extra;
+            match e {
+                Extra::Calc(_, v) => {
+                    ctx.copy_text(v);
+                    ctx.data_mut(|d| d.insert_temp(Id::new("calc-copied"), Instant::now()));
+                }
+                Extra::Setting(_, uri, _) => {
+                    shell::open(uri);
+                    close = true;
+                }
+                Extra::File(_, path) => {
+                    shell::open(&path.to_string_lossy());
+                    close = true;
+                }
+                Extra::Web(q) => {
+                    shell::open(&crate::launcher::web_url(&q));
+                    close = true;
+                }
+            }
+        }
         self.launcher.query = query;
         self.launcher.selected = selected;
         self.launcher.was_focused = was_focused;
@@ -1562,6 +1602,68 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, rect: Rect, sys: &crate::system::
 }
 
 /// A Material plain tooltip above the hovered dock item.
+/// The launcher's non-app answers: a calculator card, then rows for settings,
+/// recent files and web search.
+fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launcher::Extra], run: &mut Option<crate::launcher::Extra>, query: &str) {
+    use crate::launcher::Extra;
+    let ctx = ui.ctx().clone();
+    let mut last_kind = "";
+    for (k, e) in extras.iter().enumerate() {
+        if let Extra::Calc(expr, value) = e {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 128.0), Sense::hover());
+            let card = rect.shrink2(Vec2::new(8.0, 6.0));
+            let resp = ui.interact(card, Id::new("calc-card"), Sense::click());
+            let hover = crate::motion::spring(&ctx, Id::new("calc-hover"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+            ui.painter().rect_filled(card, CornerRadius::same(28), crate::shade::mix(p.primary_container, p.primary, 0.08 * hover));
+            ui.painter().text(card.left_top() + Vec2::new(30.0, 20.0), Align2::LEFT_TOP, expr, crate::shade::text(15.0), p.on_primary_container.gamma_multiply(0.75));
+            ui.painter().text(card.left_bottom() + Vec2::new(30.0, -14.0), Align2::LEFT_BOTTOM, format!("= {value}"), crate::shade::bold(40.0), p.on_primary_container);
+            let copied = ctx.data(|d| d.get_temp::<Instant>(Id::new("calc-copied"))).is_some_and(|t| t.elapsed() < Duration::from_millis(1600));
+            let hint = if copied { "\u{E73E}  Copied" } else { "Enter to copy" };
+            let chip = Rect::from_min_size(Pos2::new(card.right() - 150.0, card.center().y - 18.0), Vec2::new(126.0, 36.0));
+            ui.painter().rect_filled(chip, CornerRadius::same(18), if copied { p.primary } else { p.surface.gamma_multiply(0.35) });
+            let fg = if copied { p.on_primary } else { p.on_primary_container };
+            if copied {
+                ui.painter().text(chip.center() - Vec2::new(28.0, 0.0), Align2::CENTER_CENTER, "\u{E73E}", icon_font(14.0), fg);
+                ui.painter().text(chip.center() + Vec2::new(10.0, 0.0), Align2::CENTER_CENTER, "Copied", crate::shade::medium(13.0), fg);
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                ui.painter().text(chip.center(), Align2::CENTER_CENTER, hint, crate::shade::medium(13.0), fg);
+            }
+            if resp.clicked() {
+                *run = Some(e.clone());
+            }
+            continue;
+        }
+        let (kind, title, sub, glyph) = match e {
+            Extra::Setting(t, _, g) => ("Settings", t.to_string(), "Windows Settings".to_owned(), *g),
+            Extra::File(n, _) => ("Recent files", n.clone(), "Opened recently".to_owned(), if n.contains('.') { '\u{E8A5}' } else { '\u{E8B7}' }),
+            Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
+            Extra::Calc(..) => unreachable!(),
+        };
+        if kind != last_kind {
+            let (head, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+            ui.painter().text(head.left_center() + Vec2::new(12.0, 2.0), Align2::LEFT_CENTER, kind, crate::shade::medium(14.0), p.primary);
+            last_kind = kind;
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::hover());
+        let row = rect.shrink2(Vec2::new(8.0, 3.0));
+        let id = Id::new(("extra", k, query));
+        let resp = ui.interact(row, id, Sense::click());
+        let hover = crate::motion::spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+        ui.painter().rect_filled(row, CornerRadius::same(18), crate::shade::mix(p.container, p.secondary_container, hover));
+        let dot = Pos2::new(row.left() + 30.0, row.center().y);
+        ui.painter().circle_filled(dot, 18.0, p.secondary_container);
+        ui.painter().text(dot, Align2::CENTER_CENTER, glyph.to_string(), icon_font(16.0), p.on_secondary_container);
+        ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y - 9.0), Align2::LEFT_CENTER, clip(&title, 70), crate::shade::medium(14.5), p.on_surface);
+        ui.painter().text(Pos2::new(row.left() + 62.0, row.center().y + 11.0), Align2::LEFT_CENTER, sub, crate::shade::text(12.0), p.on_variant);
+        ui.painter().text(Pos2::new(row.right() - 22.0, row.center().y), Align2::CENTER_CENTER, "\u{E8A7}", icon_font(13.0), p.on_variant.gamma_multiply(0.5 + 0.5 * hover));
+        if resp.clicked() {
+            *run = Some(e.clone());
+        }
+    }
+    ui.add_space(6.0);
+}
+
 fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {
     let t = ui.ctx().animate_bool_with_time(Id::new(("tip", text)), show, 0.12);
     if t <= 0.0 {
