@@ -61,6 +61,7 @@ pub struct App {
     wall_seed: Option<material_colors::color::Argb>,
     dark: bool,
     media: Media,
+    library: crate::library::Library,
     notes: Notifications,
     system: crate::system::System,
     live: crate::live::Live,
@@ -187,6 +188,9 @@ struct Island {
     query: String,
     sent_query: String,
     results_open: bool,
+    /// The Library view replaces "Up next" (0 liked, 1 playlists, 2 recent).
+    lib_open: bool,
+    lib_tab: u8,
 }
 
 impl App {
@@ -217,6 +221,7 @@ impl App {
             wall_seed,
             dark,
             media: Media::start(wake.clone()),
+            library: crate::library::Library::start(wake.clone()),
             system: crate::system::System::start(wake.clone()),
             live: crate::live::Live::start(wake.clone()),
             notes: Notifications::start(wake),
@@ -240,7 +245,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0 },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -962,7 +967,8 @@ impl App {
         let results = self.island.results_open && self.island.tab == Tab::Media;
         // Our own player lists what plays next under the search field.
         let up_next = if self.island.tab == Tab::Media && now.own { now.up_next.len().min(3) } else { 0 };
-        let (full_w, full_h) = (460.0, if results { 440.0 } else if up_next > 0 { 236.0 + 30.0 + up_next as f32 * 44.0 } else { 236.0 });
+        let lib_view = self.island.lib_open && self.island.tab == Tab::Media && !results;
+        let (full_w, full_h) = (460.0, if results || lib_view { 440.0 } else if up_next > 0 { 236.0 + 30.0 + up_next as f32 * 44.0 } else { 236.0 });
         let t = crate::motion::spring(ctx, Id::new("island_t"), if expanded { 1.0 } else { 0.0 }, crate::motion::DEFAULT).max(0.0);
         let ease = t.min(1.0);
         let w = collapsed_w + (full_w - collapsed_w) * t;
@@ -991,6 +997,8 @@ impl App {
         let peak = self.live.peak();
         let mut icon_loader = self.icon_loader.take();
         let search = self.media.search.lock().map(|s| s.clone()).unwrap_or_default();
+        let lib = if island.lib_open { self.library.snapshot() } else { Default::default() };
+        let mut lib_send: Vec<crate::library::Cmd> = Vec::new();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-island"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet island");
@@ -1050,7 +1058,7 @@ impl App {
                         island.wheel_at = Instant::now();
                     }
                     match island.tab {
-                        Tab::Media => isl::media(ui, &p, content, &now, covers.1.as_ref(), &mut island.query, island.results_open, &search, &mut send),
+                        Tab::Media => isl::media(ui, &p, content, &now, covers.1.as_ref(), &mut island.query, island.results_open, &search, &mut send, (&mut island.lib_open, &mut island.lib_tab, &lib, &mut lib_send)),
                         Tab::Calendar => isl::calendar(ui, &p, content, &mut island.cal_offset),
                         Tab::Weather => isl::weather(ui, &p, content, weather.as_ref()),
                         Tab::Timer => isl::timer(ui, &p, content, &mut island.timer),
@@ -1242,6 +1250,9 @@ impl App {
         }
         for c in send {
             self.media.send(c);
+        }
+        for c in lib_send {
+            self.library.send(c);
         }
         if self.island.query != self.island.sent_query {
             self.island.sent_query = self.island.query.clone();
@@ -2788,7 +2799,7 @@ impl App {
 }
 
 impl Island {
-    fn query_focused(&self, ctx: &egui::Context) -> bool {
+    fn query_focused(&self, _ctx: &egui::Context) -> bool {
         self.typing && !self.query.is_empty()
     }
 }

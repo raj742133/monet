@@ -23,7 +23,140 @@ fn runtime() -> Option<&'static Runtime> {
 
 fn client() -> &'static RustyPipe {
     static C: OnceLock<RustyPipe> = OnceLock::new();
-    C.get_or_init(RustyPipe::new)
+    C.get_or_init(|| {
+        // The cache holds the sign-in cookies: keep it encrypted for this
+        // Windows user, in Monet's folder (not the working directory).
+        let builder = RustyPipe::builder();
+        let builder = match cache_path() {
+            Some(path) => builder.storage(Box::new(Protected { path })),
+            None => builder.no_storage(),
+        };
+        builder.build().unwrap_or_else(|_| RustyPipe::new())
+    })
+}
+
+fn cache_path() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("Monet");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("ytm-cache.bin"))
+}
+
+/// rustypipe's cache, encrypted with DPAPI (only this Windows user on this
+/// PC can read it back).
+struct Protected {
+    path: std::path::PathBuf,
+}
+
+impl rustypipe::cache::CacheStorage for Protected {
+    fn write(&self, data: &str) {
+        if let Some(enc) = dpapi(data.as_bytes(), true) {
+            let _ = std::fs::write(&self.path, enc);
+        }
+    }
+
+    fn read(&self) -> Option<String> {
+        let enc = std::fs::read(&self.path).ok()?;
+        String::from_utf8(dpapi(&enc, false)?).ok()
+    }
+}
+
+fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData},
+    };
+    let blob_in = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: the input blob borrows `input` for the call; the output is
+    // allocated by Windows, copied, then freed with LocalFree.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(&blob_in, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&blob_in, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok.is_err() || out.pbData.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+        Some(v)
+    }
+}
+
+/// The user's YouTube Music library.
+#[derive(Clone, Default)]
+pub struct Library {
+    pub liked: Vec<Track>,
+    /// Playlist id, name, track count.
+    pub playlists: Vec<(String, String, Option<u64>)>,
+    pub history: Vec<Track>,
+}
+
+fn track(t: rustypipe::model::TrackItem) -> Track {
+    Track { artist: t.artists.first().map(|a| a.name.clone()).unwrap_or_default(), title: t.name, id: t.id }
+}
+
+/// Signs in with a cookies.txt (Netscape format) the user exported.
+pub fn import_cookies(text: &str) -> Result<(), String> {
+    let rt = runtime().ok_or("No network runtime")?;
+    rt.block_on(client().user_auth_set_cookie_txt(text)).map_err(|e| e.to_string())
+}
+
+pub fn sign_out() {
+    if let Some(rt) = runtime() {
+        let _ = rt.block_on(client().user_auth_remove_cookie());
+    }
+}
+
+/// Liked songs, saved playlists and recent plays. `Err("signed out")` when
+/// there is no sign-in.
+pub fn library() -> Result<Library, String> {
+    let rt = runtime().ok_or("No network runtime")?;
+    let q = client().query();
+    rt.block_on(async {
+        let liked = tokio::time::timeout(TIMEOUT, q.music_liked_tracks()).await.map_err(|_| "Timed out".to_string())?;
+        let liked = match liked {
+            Ok(l) => l,
+            Err(rustypipe::error::Error::Auth(_)) => return Err("signed out".to_string()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut lib = Library { liked: liked.tracks.items.into_iter().take(200).map(track).collect(), ..Default::default() };
+        if let Ok(Ok(p)) = tokio::time::timeout(TIMEOUT, q.music_saved_playlists()).await {
+            lib.playlists = p.items.into_iter().filter(|p| !p.is_podcast).map(|p| (p.id, p.name, p.track_count)).collect();
+        }
+        if let Ok(Ok(h)) = tokio::time::timeout(TIMEOUT, q.music_history()).await {
+            let mut seen = std::collections::HashSet::new();
+            lib.history = h.items.into_iter().map(|h| track(h.item)).filter(|t| seen.insert(t.id.clone())).take(60).collect();
+        }
+        Ok(lib)
+    })
+}
+
+/// A playlist's tracks (the first 200).
+pub fn playlist(id: &str) -> Vec<Track> {
+    let Some(rt) = runtime() else { return Vec::new() };
+    match rt.block_on(async { tokio::time::timeout(TIMEOUT, client().query().authenticated().music_playlist(id)).await }) {
+        Ok(Ok(p)) => p.tracks.items.into_iter().take(200).map(track).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The cookies file the "Get cookies.txt LOCALLY" extension saved most
+/// recently in Downloads (within the last day).
+pub fn find_cookie_file() -> Option<std::path::PathBuf> {
+    let dir = crate::downloads::folder()?;
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.ends_with(".txt") && n.contains("cookies")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|(t, _)| t.elapsed().map_or(false, |d| d < Duration::from_secs(86_400)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 pub fn search(query: &str) -> Vec<Track> {

@@ -118,7 +118,10 @@ pub fn tabs(ui: &mut egui::Ui, p: &Palette, r: Rect, tab: &mut Tab) {
 
 /// Media page: art, titles, wavy progress, transport, YouTube Music search.
 #[allow(clippy::too_many_arguments)]
-pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: Option<&TextureHandle>, query: &mut String, results_open: bool, search: &Search, send: &mut Vec<Cmd>) {
+type LibArgs<'a> = (&'a mut bool, &'a mut u8, &'a crate::library::State, &'a mut Vec<crate::library::Cmd>);
+
+pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: Option<&TextureHandle>, query: &mut String, results_open: bool, search: &Search, send: &mut Vec<Cmd>, lib: LibArgs) {
+    let (lib_open, lib_tab, lib_state, lib_send) = lib;
     let ctx = ui.ctx().clone();
     let art = Rect::from_min_size(r.min + Vec2::new(4.0, 2.0), Vec2::splat(76.0));
     match cover {
@@ -198,7 +201,27 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
         }
     }
     // Search.
-    let field = Rect::from_min_size(Pos2::new(r.left(), art.bottom() + 34.0), Vec2::new(r.width(), 36.0));
+    let full = Rect::from_min_size(Pos2::new(r.left(), art.bottom() + 34.0), Vec2::new(r.width(), 36.0));
+    // Library button at the field's right.
+    let lib_btn = Rect::from_min_size(Pos2::new(full.right() - 36.0, full.top()), Vec2::splat(36.0));
+    let field = Rect::from_min_max(full.min, Pos2::new(lib_btn.left() - 8.0, full.bottom()));
+    {
+        let resp = ui.interact(lib_btn, Id::new("lib-btn"), Sense::click());
+        let onf = spring(ui.ctx(), Id::new("lib-btn-on"), if *lib_open { 1.0 } else { 0.0 }, motion::FAST);
+        let fill = mix(if resp.hovered() { Color32::from_gray(44) } else { Color32::from_gray(30) }, p.secondary_container, onf);
+        ui.painter().rect_filled(lib_btn, CornerRadius::same(18), fill);
+        ui.painter().text(lib_btn.center(), Align2::CENTER_CENTER, "\u{E8F1}", icon(14.0), mix(GREY, p.on_secondary_container, onf));
+        if resp.clicked() {
+            *lib_open = !*lib_open;
+            if *lib_open {
+                query.clear();
+                if matches!(lib_state.status, crate::library::Status::Unknown | crate::library::Status::Failed(_)) {
+                    lib_send.push(crate::library::Cmd::Load);
+                }
+            }
+        }
+        resp.on_hover_text("Your library");
+    }
     ui.painter().rect_filled(field, CornerRadius::same(18), Color32::from_gray(30));
     ui.painter().text(field.left_center() + Vec2::new(18.0, 0.0), Align2::CENTER_CENTER, "\u{E721}", icon(13.0), GREY);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(field.min + Vec2::new(34.0, 0.0), field.max - Vec2::new(10.0, 0.0))));
@@ -206,7 +229,10 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
         Vec2::new(field.width() - 44.0, field.height()),
         egui::TextEdit::singleline(query).hint_text("Search YouTube Music").frame(egui::Frame::NONE).font(text(13.5)).text_color(WHITE).vertical_align(egui::Align::Center),
     );
-    if !results_open && now.own && !now.up_next.is_empty() {
+    if !results_open && *lib_open {
+        let area = Rect::from_min_max(Pos2::new(r.left() - 4.0, field.bottom() + 10.0), Pos2::new(r.right() + 4.0, r.bottom()));
+        library(ui, p, area, lib_tab, lib_state, send, lib_send);
+    } else if !results_open && now.own && !now.up_next.is_empty() {
         let top = field.bottom() + 12.0;
         ui.painter().text(Pos2::new(r.left() + 4.0, top + 8.0), Align2::LEFT_CENTER, "Up next", medium(12.5), GREY);
         for (i, t) in now.up_next.iter().take(3).enumerate() {
@@ -620,5 +646,133 @@ pub fn visualiser(ui: &egui::Ui, right: Pos2, peak: f32, playing: bool, col: Col
     }
     if playing {
         ctx.request_repaint();
+    }
+}
+
+fn track_row(ui: &mut egui::Ui, title: &str, sub: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(14), Color32::from_gray(34));
+    }
+    ui.painter().text(rect.left_top() + Vec2::new(12.0, 6.0), Align2::LEFT_TOP, clip(title, 44), text(13.5), WHITE);
+    ui.painter().text(rect.left_top() + Vec2::new(12.0, 24.0), Align2::LEFT_TOP, clip(sub, 50), text(11.5), GREY);
+    resp
+}
+
+/// Liked songs, playlists and recent plays, or how to sign in.
+fn library(ui: &mut egui::Ui, p: &Palette, area: Rect, tab: &mut u8, st: &crate::library::State, send: &mut Vec<Cmd>, lib_send: &mut Vec<crate::library::Cmd>) {
+    use crate::library::{Cmd as L, Status};
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    let ui = &mut child;
+    match &st.status {
+        Status::Unknown | Status::Loading => {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Loading your library…").color(GREY));
+        }
+        Status::SignedOut | Status::Failed(_) => {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Connect YouTube Music").font(medium(15.0)).color(WHITE));
+            ui.add_space(4.0);
+            if let Status::Failed(e) = &st.status {
+                ui.label(egui::RichText::new(e).font(text(12.0)).color(p.error));
+                ui.add_space(4.0);
+            }
+            for (n, line) in [
+                "Open music.youtube.com in a private window and sign in.",
+                "Export its cookies with a cookies.txt extension to Downloads.",
+                "Close the private window, then press Import.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                ui.label(egui::RichText::new(format!("{}.  {line}", n + 1)).font(text(12.5)).color(GREY));
+            }
+            ui.add_space(8.0);
+            let found = crate::ytm::find_cookie_file();
+            let label = if found.is_some() { "Import cookies from Downloads" } else { "No cookies.txt in Downloads yet" };
+            let btn = egui::Button::new(egui::RichText::new(label).color(if found.is_some() { p.on_primary } else { GREY }))
+                .fill(if found.is_some() { p.primary } else { DIM })
+                .corner_radius(18)
+                .min_size(Vec2::new(0.0, 34.0));
+            if ui.add_enabled(found.is_some(), btn).clicked()
+                && let Some(path) = found
+            {
+                lib_send.push(L::Import(path));
+            }
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Stored encrypted for your Windows account only.").font(text(11.0)).color(GREY));
+        }
+        Status::Ready => {
+            if let Some((_, name, tracks)) = &st.open {
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{E72B}").font(icon(12.0)).color(WHITE)).fill(DIM).corner_radius(14)).clicked() {
+                        lib_send.push(L::Close);
+                    }
+                    ui.label(egui::RichText::new(clip(name, 36)).font(medium(14.0)).color(WHITE));
+                    if !tracks.is_empty()
+                        && ui.add(egui::Button::new(egui::RichText::new("\u{E768}  Play").color(p.on_primary)).fill(p.primary).corner_radius(14)).clicked()
+                    {
+                        send.push(Cmd::Play(tracks.clone(), 0));
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("lib-pl").show(ui, |ui| {
+                    if tracks.is_empty() {
+                        ui.label(egui::RichText::new("Loading…").color(GREY));
+                    }
+                    for (i, t) in tracks.iter().enumerate() {
+                        if track_row(ui, &t.title, &t.artist).clicked() {
+                            send.push(Cmd::Play(tracks.clone(), i));
+                        }
+                    }
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                for (k, name) in ["Liked", "Playlists", "Recent"].into_iter().enumerate() {
+                    let on = *tab == k as u8;
+                    let b = egui::Button::new(egui::RichText::new(name).font(medium(12.5)).color(if on { p.on_secondary_container } else { GREY }))
+                        .fill(if on { p.secondary_container } else { DIM })
+                        .corner_radius(14)
+                        .min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(b).clicked() {
+                        *tab = k as u8;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Sign out").font(text(11.5)).color(GREY)).frame(false)).clicked() {
+                        lib_send.push(L::SignOut);
+                    }
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{E72C}").font(icon(11.0)).color(GREY)).frame(false)).on_hover_text("Refresh").clicked() {
+                        lib_send.push(L::Load);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt(("lib", *tab)).show(ui, |ui| match *tab {
+                1 => {
+                    if st.lib.playlists.is_empty() {
+                        ui.label(egui::RichText::new("No saved playlists.").color(GREY));
+                    }
+                    for (id, name, count) in &st.lib.playlists {
+                        let sub = count.map_or("Playlist".to_string(), |c| format!("{c} songs"));
+                        if track_row(ui, name, &sub).clicked() {
+                            lib_send.push(L::Open(id.clone(), name.clone()));
+                        }
+                    }
+                }
+                k => {
+                    let list = if k == 0 { &st.lib.liked } else { &st.lib.history };
+                    if list.is_empty() {
+                        ui.label(egui::RichText::new(if k == 0 { "No liked songs yet." } else { "Nothing played recently." }).color(GREY));
+                    }
+                    for (i, t) in list.iter().enumerate() {
+                        if track_row(ui, &t.title, &t.artist).clicked() {
+                            send.push(Cmd::Play(list.clone(), i));
+                        }
+                    }
+                }
+            });
+        }
     }
 }

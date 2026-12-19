@@ -10,6 +10,7 @@ mod icons;
 mod iconstyle;
 mod island;
 mod launcher;
+mod library;
 mod mixer;
 mod live;
 mod media;
