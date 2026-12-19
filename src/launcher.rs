@@ -82,6 +82,8 @@ pub enum Extra {
     File(String, PathBuf),
     /// Web search for the query.
     Web(String),
+    /// A quicklink: title, address, Segoe glyph.
+    Link(String, String, char),
     /// An open window: handle, title, app name, the app's exe (for its icon).
     Window(isize, String, String, PathBuf),
     /// Copied text from the clipboard history, and how long ago.
@@ -232,6 +234,13 @@ pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) 
     if q.is_empty() {
         return out;
     }
+    if let Some(link) = quicklink(q) {
+        out.push(link);
+        return out;
+    }
+    if let Some(url) = as_address(q) {
+        out.push(Extra::Link(format!("Open {q}"), url, '\u{E71B}'));
+    }
     if let Some(v) = calc(q) {
         out.push(Extra::Calc(q.to_owned(), format_number(v)));
         return out;
@@ -254,6 +263,58 @@ pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) 
     }
     out.push(Extra::Web(q.to_owned()));
     out
+}
+
+/// Quicklink prefixes: "gh rust egui" searches GitHub, and so on.
+pub const QUICKLINKS: [(&str, &str, &str, char); 7] = [
+    ("gh", "GitHub", "https://github.com/search?type=repositories&q=", '\u{E943}'),
+    ("yt", "YouTube", "https://www.youtube.com/results?search_query=", '\u{E714}'),
+    ("ytm", "YouTube Music", "https://music.youtube.com/search?q=", '\u{E8D6}'),
+    ("wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search=", '\u{E82D}'),
+    ("maps", "Google Maps", "https://www.google.com/maps/search/", '\u{E707}'),
+    ("npm", "npm", "https://www.npmjs.com/search?q=", '\u{E7B8}'),
+    ("crates", "crates.io", "https://crates.io/search?q=", '\u{E7B8}'),
+];
+
+fn quicklink(q: &str) -> Option<Extra> {
+    let (head, rest) = q.split_once(' ')?;
+    let rest = rest.trim();
+    let (_, name, base, glyph) = QUICKLINKS.iter().find(|l| l.0.eq_ignore_ascii_case(head))?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(Extra::Link(format!("Search {name} for \u{201C}{rest}\u{201D}"), format!("{base}{}", encode(rest)), *glyph))
+}
+
+/// "github.com/x" or "https://..." as an address to open.
+fn as_address(q: &str) -> Option<String> {
+    if q.contains(' ') || q.contains('\\') {
+        return None;
+    }
+    let lower = q.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(q.to_owned());
+    }
+    let host = lower.split('/').next()?;
+    let tld = host.rsplit('.').next()?;
+    // File names look like hosts too: "notes.md", "setup.exe".
+    const FILES: [&str; 20] = ["txt", "md", "rs", "py", "js", "ts", "exe", "pdf", "png", "jpg", "doc", "docx", "zip", "json", "toml", "lnk", "mp4", "mp3", "ps1", "apk"];
+    if FILES.contains(&tld) && !q.contains('/') {
+        return None;
+    }
+    (host.contains('.') && tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) && !host.starts_with('.')).then(|| format!("https://{q}"))
+}
+
+fn encode(q: &str) -> String {
+    let mut s = String::new();
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => s.push(b as char),
+            b' ' => s.push('+'),
+            _ => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    s
 }
 
 /// A Google search address for the query.
@@ -378,6 +439,16 @@ mod tests {
         assert_eq!(calc("2+"), None);
         assert_eq!(format_number(0.1 + 0.2), "0.3");
         assert_eq!(web_url("rust egui & co"), "https://www.google.com/search?q=rust+egui+%26+co");
+    }
+
+    #[test]
+    fn quicklinks() {
+        assert_eq!(extras("gh egui dock", &[]), vec![Extra::Link("Search GitHub for \u{201C}egui dock\u{201D}".into(), "https://github.com/search?type=repositories&q=egui+dock".into(), '\u{E943}')]);
+        assert!(matches!(&extras("github.com/emilk/egui", &[])[0], Extra::Link(_, u, _) if u == "https://github.com/emilk/egui"));
+        assert!(!matches!(extras("readme.md", &[]).first(), Some(Extra::Link(..))));
+        assert!(matches!(extras("example.com", &[]).first(), Some(Extra::Link(..))));
+        assert!(!matches!(extras("1.5", &[]).first(), Some(Extra::Link(..))));
+        assert!(!matches!(extras("gh", &[]).first(), Some(Extra::Link(..))));
     }
 
     #[test]

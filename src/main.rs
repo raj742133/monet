@@ -10,6 +10,7 @@ mod launcher;
 mod live;
 mod media;
 mod motion;
+mod preview;
 mod notifications;
 mod shade;
 mod shell;

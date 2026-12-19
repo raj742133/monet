@@ -75,6 +75,13 @@ pub struct App {
     dock_visible: bool,
     dock_hover: bool,
     dock_linger: Instant,
+    /// Live window previews over the dock: the app's exe and the icon's x (points).
+    preview: Option<(PathBuf, f32)>,
+    /// The icon the pointer rests on, and since when.
+    preview_rest: Option<(PathBuf, Instant)>,
+    /// When the pointer was last over the icon or the previews.
+    preview_seen: Instant,
+    thumbs: crate::preview::Thumbs,
     dock_passthrough: bool,
     panel_closed_at: Instant,
     corner_since: Option<Instant>,
@@ -188,6 +195,10 @@ impl App {
             dock_visible: true,
             dock_hover: false,
             dock_linger: Instant::now(),
+            preview: None,
+            preview_rest: None,
+            preview_seen: Instant::now(),
+            thumbs: crate::preview::Thumbs::default(),
             dock_passthrough: false,
             panel_closed_at: Instant::now() - Duration::from_secs(10),
             corner_since: None,
@@ -346,6 +357,7 @@ impl eframe::App for App {
         self.watch_notifications();
         self.watch_system();
         self.island(ctx);
+        self.previews(ctx);
         if self.launcher.open {
             self.launcher(ctx);
         }
@@ -451,7 +463,7 @@ impl App {
         let at_edge = cy >= sh - 2.0 && cx >= left - 60.0 && cx <= right + 60.0;
         let covered = shell::foreground_covers(left * ppp, top * ppp, right * ppp, bottom * ppp);
         let popup = egui::Popup::is_any_open(ctx);
-        let busy = over || at_edge || popup || self.launcher.open;
+        let busy = over || at_edge || popup || self.launcher.open || self.preview.is_some();
         if busy {
             self.dock_linger = Instant::now();
         }
@@ -488,6 +500,7 @@ impl App {
         place(ctx, "dock", Pos2::new((sw - width) / 2.0, y), Some(Vec2::new(width, DOCK_H)));
 
         let mut activate: Option<usize> = None;
+        let mut preview_open: Option<(PathBuf, f32)> = None;
         let mut toggle_pin: Option<usize> = None;
         let mut bell = false;
         let mut drawer = false;
@@ -588,11 +601,35 @@ impl App {
                         ui.close();
                     }
                 });
+                // Resting on a running app opens its window previews.
+                let previewing = self.preview.as_ref().is_some_and(|(x, _)| x == &entry.exe);
+                if resp.hovered() && !entry.windows.is_empty() {
+                    let screen_x = (sw - width) / 2.0 + rect.center().x;
+                    match &self.preview_rest {
+                        Some((x, t)) if x == &entry.exe => {
+                            if !previewing && (t.elapsed() > Duration::from_millis(450) || self.preview.is_some()) {
+                                preview_open = Some((entry.exe.clone(), screen_x));
+                            }
+                        }
+                        _ => self.preview_rest = Some((entry.exe.clone(), Instant::now())),
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else if self.preview_rest.as_ref().is_some_and(|(x, _)| x == &entry.exe) && !resp.hovered() {
+                    self.preview_rest = None;
+                }
+                if resp.hovered() && previewing {
+                    self.preview_seen = Instant::now();
+                }
                 let label = if entry.windows.len() > 1 { format!("{}  ·  {} windows", entry.name, entry.windows.len()) } else { entry.name.clone() };
-                tooltip(ui, &p, rect, resp.hovered(), &label);
+                tooltip(ui, &p, rect, resp.hovered() && !previewing && self.preview.is_none(), &label);
             }
         }
+        if let Some(pv) = preview_open {
+            self.preview = Some(pv);
+            self.preview_seen = Instant::now();
+        }
         if let Some(i) = activate {
+            self.preview = None;
             apps::activate(&self.entries[i]);
             self.last_refresh = Instant::now() - Duration::from_secs(10);
         }
@@ -984,6 +1021,126 @@ impl App {
         self.panel_open = false;
     }
 
+    /// Live thumbnails of the hovered app's windows, above its dock icon.
+    fn previews(&mut self, ctx: &egui::Context) {
+        let gone = self.panel_open || self.launcher.open || !self.dock_visible;
+        let Some((exe, anchor)) = self.preview.clone().filter(|_| !gone) else {
+            self.preview = None;
+            self.thumbs.clear();
+            return;
+        };
+        let Some(entry) = self.entries.iter().find(|e| e.exe == exe).cloned() else {
+            self.preview = None;
+            self.thumbs.clear();
+            return;
+        };
+        if entry.windows.is_empty() {
+            self.preview = None;
+            self.thumbs.clear();
+            return;
+        }
+        let p = self.pal();
+        let (sw, sh) = screen(ctx);
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let n = entry.windows.len().min(5);
+        let (card_w, thumb_h) = (232.0, 136.0);
+        let (w, h) = (n as f32 * (card_w + 10.0) + 22.0, thumb_h + 70.0);
+        let x = (anchor - w / 2.0).clamp(8.0, sw - w - 8.0);
+        let y = sh - DOCK_H - h + 14.0;
+        // Close once the pointer has left both the icon and the previews for a moment.
+        let (cx, cy) = shell::cursor();
+        let (cx, cy) = (cx / ppp, cy / ppp);
+        if cx >= x && cx <= x + w && cy >= y && cy <= y + h {
+            self.preview_seen = Instant::now();
+        }
+        if self.preview_seen.elapsed() > Duration::from_millis(350) {
+            self.preview = None;
+            self.thumbs.clear();
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(33));
+        let builder = ViewportBuilder::default()
+            .with_title("Monet previews")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_inner_size([w, h])
+            .with_position([x, y]);
+        let mut focus: Option<isize> = None;
+        let mut close_win: Option<isize> = None;
+        let icon = self.icon(ctx, &exe);
+        let mut items: Vec<(isize, [i32; 4], u8)> = Vec::new();
+        let sizes: Vec<Option<(f32, f32)>> = entry.windows.iter().map(|win| self.thumbs.source_size(win.hwnd)).collect();
+        let enter = crate::motion::spring(ctx, Id::new(("preview-enter", exe.to_string_lossy().to_string())), 1.0, crate::motion::FAST);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-previews"), builder, |vui, _| {
+            let ctx = vui.ctx().clone();
+            shell::clean_window("Monet previews");
+            shell::make_noactivate("Monet previews");
+            place(&ctx, "previews", Pos2::new(x, y), Some(Vec2::new(w, h)));
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
+                let r = ui.max_rect().shrink(6.0);
+                let r = Rect::from_min_max(r.min + Vec2::new(0.0, (1.0 - enter) * 12.0), r.max);
+                for k in 1..=3 {
+                    ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(28 + k * 2), Color32::from_black_alpha(14));
+                }
+                ui.painter().rect_filled(r, CornerRadius::same(28), p.container);
+                for (k, win) in entry.windows.iter().take(n).enumerate() {
+                    let card = Rect::from_min_size(Pos2::new(r.left() + 10.0 + k as f32 * (card_w + 10.0), r.top() + 10.0), Vec2::new(card_w, r.height() - 20.0));
+                    let id = Id::new(("preview-card", win.hwnd));
+                    let resp = ui.interact(card, id, Sense::click());
+                    let hover = crate::motion::spring(&ctx, id.with("h"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
+                    ui.painter().rect_filled(card, CornerRadius::same(20), crate::shade::mix(p.container, p.secondary_container, 0.35 + 0.65 * hover));
+                    // Title row: app icon, window title, close.
+                    let row_y = card.top() + 22.0;
+                    if let Some(t) = &icon {
+                        ui.painter().image(t.id(), Rect::from_center_size(Pos2::new(card.left() + 22.0, row_y), Vec2::splat(18.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    }
+                    ui.painter().text(Pos2::new(card.left() + 38.0, row_y), Align2::LEFT_CENTER, clip(&win.title, 24), crate::shade::medium(12.5), p.on_surface);
+                    let xr = Rect::from_center_size(Pos2::new(card.right() - 20.0, row_y), Vec2::splat(24.0));
+                    let xresp = ui.interact(xr, id.with("x"), Sense::click());
+                    if hover > 0.05 || xresp.hovered() {
+                        ui.painter().circle_filled(xr.center(), 12.0, if xresp.hovered() { p.error } else { p.container_highest.gamma_multiply(hover) });
+                        ui.painter().text(xr.center(), Align2::CENTER_CENTER, "\u{E711}", icon_font(10.0), if xresp.hovered() { Color32::WHITE } else { p.on_surface.gamma_multiply(hover) });
+                    }
+                    if xresp.clicked() {
+                        close_win = Some(win.hwnd);
+                    } else if resp.clicked() {
+                        focus = Some(win.hwnd);
+                    }
+                    // The live image, fitted to the box, or the icon when minimized.
+                    let bx = Rect::from_min_max(Pos2::new(card.left() + 10.0, card.top() + 40.0), Pos2::new(card.right() - 10.0, card.bottom() - 10.0));
+                    if crate::preview::minimized(win.hwnd) {
+                        ui.painter().rect_filled(bx, CornerRadius::same(12), p.container_highest.gamma_multiply(0.6));
+                        if let Some(t) = &icon {
+                            crate::iconstyle::paint(ui.painter(), Rect::from_center_size(bx.center() - Vec2::new(0.0, 8.0), Vec2::splat(44.0)), t, &p);
+                        }
+                        ui.painter().text(bx.center() + Vec2::new(0.0, 32.0), Align2::CENTER_CENTER, "Minimised", crate::shade::text(11.5), p.on_variant);
+                        continue;
+                    }
+                    let (sw_, sh_) = sizes.get(k).copied().flatten().unwrap_or((16.0, 10.0));
+                    let scale = (bx.width() / sw_).min(bx.height() / sh_);
+                    let fit = Rect::from_center_size(bx.center(), Vec2::new(sw_ * scale, sh_ * scale));
+                    let px = |v: f32| (v * ppp).round() as i32;
+                    items.push((win.hwnd, [px(fit.left()), px(fit.top()), px(fit.right()), px(fit.bottom())], (255.0 * enter) as u8));
+                }
+            });
+        });
+        if let Some(dest) = crate::preview::own_window("Monet previews") {
+            self.thumbs.sync(dest, &items);
+        }
+        if let Some(hwnd) = focus {
+            apps::focus_window(hwnd);
+            self.preview = None;
+            self.thumbs.clear();
+        }
+        if let Some(hwnd) = close_win {
+            crate::preview::close(hwnd);
+            self.last_refresh = Instant::now() - Duration::from_secs(10);
+        }
+    }
+
     fn launcher(&mut self, ctx: &egui::Context) {
         let p = self.pal();
         let (sw, sh) = screen(ctx);
@@ -1258,6 +1415,10 @@ impl App {
                 }
                 Extra::Web(q) => {
                     shell::open(&crate::launcher::web_url(&q));
+                    close = true;
+                }
+                Extra::Link(_, url, _) => {
+                    shell::open(&url);
                     close = true;
                 }
                 Extra::Window(hwnd, ..) => {
@@ -1749,6 +1910,7 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             Extra::Command(t, _, g) => ("Commands", t.to_string(), "Monet".to_owned(), *g),
             Extra::Setting(t, _, g) => ("Settings", t.to_string(), "Windows Settings".to_owned(), *g),
             Extra::File(n, _) => ("Recent files", n.clone(), "Opened recently".to_owned(), if n.contains('.') { '\u{E8A5}' } else { '\u{E8B7}' }),
+            Extra::Link(t, url, g) => ("Quicklinks", t.clone(), url.split('/').nth(2).unwrap_or("").to_owned(), *g),
             Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
             Extra::Calc(..) => unreachable!(),
         };

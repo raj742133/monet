@@ -319,7 +319,7 @@ fn fetch_weather() -> Option<Weather> {
                     },
                     max: n(d, "maxtempC"),
                     min: n(d, "mintempC"),
-                    code: d.get("hourly").and_then(|h| h.get(4)).map(|h| n(h, "weatherCode") as u32).unwrap_or(113),
+                    code: d.get("hourly").and_then(|h| h.get(4)).map(|h| known_code(n(h, "weatherCode") as u32, &h.get("weatherDesc").and_then(|d| d.get(0)).map(|d| s(d, "value")).unwrap_or_default())).unwrap_or(113),
                 })
                 .collect()
         })
@@ -331,9 +331,38 @@ fn fetch_weather() -> Option<Weather> {
         desc: desc.trim().to_owned(),
         humidity: n(cur, "humidity") as u32,
         wind: n(cur, "windspeedKmph") as u32,
-        code: n(cur, "weatherCode") as u32,
+        code: known_code(n(cur, "weatherCode") as u32, &desc),
         days,
     })
+}
+
+/// wttr.in sometimes sends codes outside its documented list (149 for
+/// "Smoky haze"); read those from the description instead of guessing rain.
+fn known_code(code: u32, desc: &str) -> u32 {
+    const KNOWN: [u32; 48] = [
+        113, 116, 119, 122, 143, 176, 179, 182, 185, 200, 227, 230, 248, 260, 263, 266, 281, 284, 293, 296, 299, 302, 305, 308, 311, 314, 317, 320, 323, 326, 329, 332, 335, 338, 350, 353, 356, 359,
+        362, 365, 368, 371, 374, 377, 386, 389, 392, 395,
+    ];
+    if KNOWN.contains(&code) {
+        return code;
+    }
+    let d = desc.to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|k| d.contains(k));
+    if has(&["thunder", "storm"]) {
+        200
+    } else if has(&["snow", "sleet", "ice", "blizzard"]) {
+        338
+    } else if has(&["rain", "drizzle", "shower"]) {
+        296
+    } else if has(&["haze", "smoke", "smoky", "mist", "fog", "dust", "sand"]) {
+        143
+    } else if has(&["partly"]) {
+        116
+    } else if has(&["sun", "clear"]) {
+        113
+    } else {
+        119
+    }
 }
 
 /// "2026-12-20" -> "Sun".
@@ -381,6 +410,13 @@ pub fn weather_glyph(code: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn odd_weather_codes() {
+        assert_eq!(super::known_code(149, "Smoky haze"), 143);
+        assert_eq!(super::known_code(296, "Light rain"), 296);
+        assert_eq!(super::known_code(999, ""), 119);
+    }
+
     #[test]
     fn calendar_math() {
         assert_eq!(super::weekday(2026, 12, 18), 5); // Friday
