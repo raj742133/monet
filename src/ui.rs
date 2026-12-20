@@ -1111,10 +1111,10 @@ impl App {
         let show = live || self.island.armed || file_drag || !self.island_autohide;
         let vis = crate::motion::spring(ctx, Id::new("island_vis"), if show { 1.0 } else { 0.0 }, crate::motion::DEFAULT).clamp(-0.1, 1.1);
         let lift = ((1.0 - vis) * (h + 14.0)).round();
-        // Over the pill without touching the top edge: it fades so the tab
+        // A live pill rests semi-transparent so it stays out of the way, and turns solid under the pointer (the old rule faded it when hovered); idle it hides.
         // under it shows, and clicks go to the tab.
-        let interactive = over && (self.island.armed || file_drag || heads.is_some());
-        let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if over && !interactive && !expanded { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
+        let interactive = over && (self.island.armed || file_drag || heads.is_some() || live);
+        let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if live && !over && !expanded && !self.island.armed && heads.is_none() { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
         if cy < win.bottom() + 40.0 && cx >= win.left() - 80.0 && cx <= win.right() + 80.0 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1176,7 +1176,7 @@ impl App {
                 if vis <= 0.01 && !show {
                     return;
                 }
-                ui.set_opacity(1.0 - 0.8 * ghost);
+                ui.set_opacity(1.0 - 0.45 * ghost);
                 let r = local;
                 ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(ISLAND_W, ISLAND_H)));
                 let radius = (collapsed_h / 2.0 + (32.0 - collapsed_h / 2.0) * ease) as u8;
