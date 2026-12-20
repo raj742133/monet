@@ -143,8 +143,29 @@ impl Own {
     }
 }
 
+/// Opens the current track; when its audio can't be fetched, moves on to the
+/// next one (up to three) so playback does not just stop.
+fn open_skipping(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
+    for _ in 0..3 {
+        if open(own, now) {
+            return true;
+        }
+        match own.next_index() {
+            Some(i) if i != own.index => own.index = i,
+            _ => break,
+        }
+    }
+    false
+}
+
 fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
     let Some(track) = own.queue.get(own.index).cloned() else { return false };
+    // Fetching the audio takes a few seconds: say so instead of looking idle.
+    if let Ok(mut n) = now.lock() {
+        n.title = track.title.clone();
+        n.artist = "Loading…".into();
+        n.active = true;
+    }
     let Some(file) = ytm::download(&track.id) else {
         if let Ok(mut n) = now.lock() {
             n.title = track.title;
@@ -190,8 +211,14 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
     let mut own: Option<Own> = None;
     let wake = Arc::new(wake);
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A command read ahead while collapsing a burst of "next" presses.
+    let mut stash: Option<Cmd> = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(600)) {
+        let msg = match stash.take() {
+            Some(c) => Ok(c),
+            None => rx.recv_timeout(Duration::from_millis(600)),
+        };
+        match msg {
             Ok(Cmd::Search(q)) => {
                 if let Ok(mut s) = search.lock() {
                     s.query = q.clone();
@@ -239,9 +266,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                     if o.shuffle {
                         o.shuffle_rest();
                     }
-                    if open(&mut o, &now) {
-                        own = Some(o);
-                    }
+                    // Kept even when the audio failed, so next/previous still work.
+                    open_skipping(&mut o, &now);
+                    own = Some(o);
                 }
                 wake();
             }
@@ -273,14 +300,31 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                     && o.index + 1 + n < o.queue.len()
                 {
                     o.index += 1 + n;
-                    open(o, &now);
+                    open_skipping(o, &now);
                 }
             }
             Ok(Cmd::Next) => {
                 if let Some(o) = &mut own {
-                    if let Some(i) = o.next_index() {
-                        o.index = i;
-                        open(o, &now);
+                    // Pressing next several times quickly skips that many tracks
+                    // instead of downloading each one in turn.
+                    let mut presses = 1;
+                    while let Ok(c) = rx.try_recv() {
+                        if matches!(c, Cmd::Next) {
+                            presses += 1;
+                        } else {
+                            stash = Some(c);
+                            break;
+                        }
+                    }
+                    let mut moved = false;
+                    for _ in 0..presses {
+                        if let Some(i) = o.next_index() {
+                            o.index = i;
+                            moved = true;
+                        }
+                    }
+                    if moved {
+                        open_skipping(o, &now);
                     }
                 } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
                     let _ = s.TrySkipNextAsync();
@@ -296,7 +340,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                         }
                     } else {
                         o.index = o.index.saturating_sub(1);
-                        open(o, &now);
+                        if !open(o, &now) {
+                            // Nothing playable before it: stay on the failed track.
+                        }
                     }
                 } else if let Some(s) = manager.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
                     let _ = s.TrySkipPreviousAsync();
@@ -325,7 +371,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 open(o, &now);
             } else if let Some(i) = o.next_index() {
                 o.index = i;
-                open(o, &now);
+                open_skipping(o, &now);
             }
         }
         // Autoplay: near the end of the queue, fetch a radio for the

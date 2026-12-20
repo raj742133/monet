@@ -332,18 +332,51 @@ fn ytdlp() -> Option<std::path::PathBuf> {
     })
 }
 
+/// A JavaScript runtime yt-dlp can use to solve YouTube's download-speed
+/// challenge. Without one, some tracks fail with "403 Forbidden" at random.
+fn js_runtime() -> Option<&'static str> {
+    static RT: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *RT.get_or_init(|| {
+        let path = std::env::var_os("PATH")?;
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+        ["deno", "node", "bun"].into_iter().find(|n| dirs.iter().any(|d| d.join(format!("{n}.exe")).exists()))
+    })
+}
+
+fn play_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-play.log")) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn download_with_ytdlp(id: &str, dir: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::os::windows::process::CommandExt;
     let exe = ytdlp()?;
     let out = dir.join(format!("{id}.webm"));
-    let status = std::process::Command::new(exe)
-        .args(["-f", "251/250/bestaudio[ext=webm]", "--no-playlist", "--no-progress", "--quiet", "-o"])
-        .arg(&out)
-        .arg(format!("https://music.youtube.com/watch?v={id}"))
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status()
-        .ok()?;
-    (status.success() && out.metadata().is_ok_and(|m| m.len() > 10_000)).then_some(out)
+    // Up to three tries: a 403 or a dropped connection is often gone on the
+    // next one. Later tries ask for any audio format.
+    for attempt in 0..3 {
+        let _ = std::fs::remove_file(&out);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["-f", if attempt == 0 { "251/250/bestaudio[ext=webm]" } else { "bestaudio[ext=webm]/251/bestaudio" }, "--no-playlist", "--no-progress", "--quiet", "--retries", "3", "--socket-timeout", "20", "-o"])
+            .arg(&out)
+            .arg(format!("https://music.youtube.com/watch?v={id}"))
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Some(rt) = js_runtime() {
+            cmd.args(["--js-runtimes", rt]);
+        }
+        match cmd.output() {
+            Ok(o) if o.status.success() && out.metadata().is_ok_and(|m| m.len() > 10_000) => return Some(out),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                play_log(&format!("yt-dlp {id} attempt {attempt}: {}", err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("failed").trim()));
+            }
+            Err(e) => play_log(&format!("yt-dlp {id}: couldn't run: {e}")),
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    None
 }
 
 #[cfg(test)]
