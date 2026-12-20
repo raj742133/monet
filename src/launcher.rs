@@ -67,11 +67,54 @@ pub fn unhide_all() -> usize {
     n
 }
 
+static STORE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads every app Windows lists in Start, Store apps included (Claude, Terminal,
+/// Photos...), which have no shortcut file to find. Runs in the background;
+/// the next `scan` picks the result up.
+pub fn refresh_store() {
+    let _ = std::thread::Builder::new().name("monet-startapps".into()).spawn(|| {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }"])
+            .creation_flags(0x0800_0000)
+            .output();
+        let Ok(out) = out else { return };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let apps: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|l| {
+                let (name, id) = l.trim().split_once('\t')?;
+                (!name.is_empty() && !id.is_empty()).then(|| (name.to_owned(), id.to_owned()))
+            })
+            .collect();
+        if let Ok(mut s) = STORE.lock() {
+            *s = apps;
+        }
+    });
+}
+
+fn junk(lower: &str) -> bool {
+    const JUNK: [&str; 12] = ["uninstall", "readme", "license", "documentation", "help", "website", "release notes", "manual", "faq", "what's new", "changelog", "support"];
+    JUNK.iter().any(|j| lower.contains(j))
+}
+
 pub fn scan() -> Vec<AppItem> {
     let mut out = Vec::new();
     for var in ["ProgramData", "APPDATA"] {
         if let Some(base) = std::env::var_os(var) {
             walk(&Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs"), 0, &mut out);
+        }
+    }
+    // Apps Start knows that have no shortcut file in the folders above.
+    let have: std::collections::HashSet<String> = out.iter().map(|a| a.lower.clone()).collect();
+    if let Ok(store) = STORE.lock() {
+        for (name, id) in store.iter() {
+            let lower = name.to_lowercase();
+            if have.contains(&lower) || junk(&lower) {
+                continue;
+            }
+            out.push(AppItem { name: name.clone(), lower, path: PathBuf::from(format!("shell:AppsFolder\\{id}")) });
         }
     }
     let hidden = hidden();

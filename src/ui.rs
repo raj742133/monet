@@ -1618,10 +1618,11 @@ impl App {
             self.launcher.open = false;
             return;
         }
-        if !self.launcher.scanned {
-            self.launcher.items = crate::launcher::scan();
-            self.launcher.scanned = true;
-        }
+        // Rescan on every open: new installs show up, and Store apps arrive
+        // once the background Start-menu query has finished.
+        self.launcher.items = crate::launcher::scan();
+        self.launcher.scanned = true;
+        crate::launcher::refresh_store();
         self.launcher.recent = crate::launcher::recent_files();
         self.launcher.prev_fg = shell::foreground_app();
         self.launcher.snippets = crate::emoji::snippets::all();

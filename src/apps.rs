@@ -269,6 +269,27 @@ pub fn icon(exe: &Path) -> Option<ColorImage> {
     }
 }
 
+/// The icon of a shell item named by its parsing name, such as
+/// `shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude` (Store apps).
+pub fn shell_icon(name: &Path) -> Option<ColorImage> {
+    use windows::Win32::UI::Shell::{SHGFI_PIDL, SHParseDisplayName};
+    let wide: Vec<u16> = name.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the PIDL is freed below; structures are local.
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).ok()?;
+        let mut info = SHFILEINFOW::default();
+        let r = SHGetFileInfoW(PCWSTR(pidl as *const u16), FILE_ATTRIBUTE_NORMAL, Some(&mut info), size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON);
+        windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+        if r == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let image = hicon_image(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        image
+    }
+}
+
 /// A shortcut's icon without the arrow overlay the shell adds to `.lnk` files:
 /// the icon the shortcut names, else its target's.
 pub fn lnk_icon(lnk: &Path) -> Option<ColorImage> {

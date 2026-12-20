@@ -64,6 +64,7 @@ fn main() -> eframe::Result {
     if hide_taskbar {
         shell::hide_taskbar();
     }
+    launcher::refresh_store();
     let result = eframe::run_native("Monet", opts, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, hide_taskbar)))));
     if hide_taskbar {
         shell::restore_taskbar();

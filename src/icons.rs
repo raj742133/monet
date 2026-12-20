@@ -28,7 +28,7 @@ impl Icons {
             }
             for path in rx {
                 let is_lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-                let img = if is_lnk { crate::apps::lnk_icon(&path).or_else(|| crate::apps::icon(&path)) } else { crate::apps::icon(&path) };
+                let img = if path.to_string_lossy().starts_with("shell:") { crate::apps::shell_icon(&path) } else if is_lnk { crate::apps::lnk_icon(&path).or_else(|| crate::apps::icon(&path)) } else { crate::apps::icon(&path) };
                 if let Ok(mut d) = out.lock() {
                     d.push((path, img));
                 }

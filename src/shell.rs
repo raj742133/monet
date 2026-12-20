@@ -382,6 +382,18 @@ unsafe extern "system" fn no_frame_proc(
         let frame = (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME).0;
         st.styleNew = (st.styleNew & !frame) | WS_POPUP.0;
     }
+    // Losing or gaining focus (a new window of ours opening) made Windows
+    // paint a title bar over the top of the window for a frame: no
+    // non-client painting at all, and no caption redraw on activation.
+    const WM_NCPAINT: u32 = 0x0085;
+    const WM_NCACTIVATE: u32 = 0x0086;
+    if msg == WM_NCPAINT {
+        return LRESULT(0);
+    }
+    if msg == WM_NCACTIVATE {
+        // SAFETY: lParam -1 tells the default handler not to repaint the frame.
+        return unsafe { DefSubclassProc(h, msg, wp, windows::Win32::Foundation::LPARAM(-1)) };
+    }
     if msg == WM_NCCALCSIZE && wp.0 != 0 {
         // Leaving the proposed rectangle as is makes the client area the window.
         return LRESULT(0);
