@@ -126,6 +126,11 @@ pub struct App {
     clips: crate::clipboard::History,
     power_open: bool,
     settings_open: bool,
+    /// Monet's settings window: the open page.
+    settings_win: Option<u8>,
+    island_autohide: bool,
+    island_x: f32,
+    claude_activity: bool,
     power_armed: Option<shell::Power>,
     tint: (u64, Option<Palette>),
     icon_loader: Option<crate::icons::Icons>,
@@ -298,6 +303,10 @@ impl App {
             clips: crate::clipboard::History::start(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
             settings_open: std::env::var_os("MONET_SETTINGS").is_some(),
+            settings_win: std::env::var_os("MONET_SETTINGS_WIN").map(|_| 0),
+            island_autohide: apps::load_config().island_autohide,
+            island_x: apps::load_config().island_x,
+            claude_activity: apps::load_config().claude_activity,
             power_armed: None,
             tint: (u64::MAX, None),
             icon_loader: Some(crate::icons::Icons::start(ctx.clone())),
@@ -466,6 +475,9 @@ impl eframe::App for App {
         self.grab_screen(ctx);
         if self.launcher.open {
             self.launcher(ctx);
+        }
+        if self.settings_win.is_some() {
+            self.settings_window(ctx);
         }
         let shade = ctx.animate_value_with_time(Id::new("shade_t"), if self.panel_open { 1.0 } else { 0.0 }, 0.24);
         if self.panel_open || shade > 0.01 {
@@ -974,6 +986,7 @@ impl App {
         let privacy = [(stats.cam_in_use, Color32::from_rgb(0x4C, 0xD9, 0x64)), (stats.mic_in_use, Color32::from_rgb(0xFF, 0x9F, 0x0A))];
         let dots = privacy.iter().filter(|d| d.0).count() as f32;
         let mut open_shade = false;
+        let mut open_settings = false;
         let (collapsed_w, collapsed_h) = if hud.is_some() {
             (300.0, 44.0)
         } else if heads.is_some() {
@@ -1130,6 +1143,19 @@ impl App {
                 if ease >= 0.5 {
                     let inner = r.shrink2(Vec2::new(20.0, 16.0));
                     isl::tabs(ui, &p, Rect::from_min_size(inner.min, Vec2::new(inner.width(), 32.0)), &mut island.tab);
+                    // Settings gear at the end of the tab row.
+                    {
+                        let g = Rect::from_center_size(Pos2::new(inner.right() - 14.0, inner.top() + 16.0), Vec2::splat(30.0));
+                        let resp = ui.interact(g, Id::new("isl-gear"), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().circle_filled(g.center(), 15.0, Color32::from_gray(40));
+                        }
+                        ui.painter().text(g.center(), Align2::CENTER_CENTER, "\u{E713}", crate::shade::icon(14.0), if resp.hovered() { isl::WHITE } else { isl::GREY });
+                        if resp.clicked() {
+                            open_settings = true;
+                        }
+                        resp.on_hover_text("Monet settings");
+                    }
                     let content = Rect::from_min_max(Pos2::new(inner.left(), inner.top() + 46.0), inner.max);
                     // Wheel flips pages (not over the search results list).
                     let wheel = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1323,6 +1349,9 @@ impl App {
             // Open on what matters now.
             self.island.tab = if self.island.timer.is_some_and(|t| t.running()) { Tab::Timer } else if now.active { Tab::Media } else { self.island.tab };
         }
+        if open_settings {
+            self.settings_win = Some(0);
+        }
         if open_shade {
             self.headsup = None;
             self.panel_closed_at = Instant::now() - Duration::from_secs(10);
@@ -1340,6 +1369,74 @@ impl App {
             self.island.sent_query = self.island.query.clone();
             self.media.send(Cmd::Search(self.island.query.clone()));
             self.island.results_open = !self.island.query.trim().is_empty();
+        }
+    }
+
+    /// Monet's own settings window (a normal, movable window).
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let p = self.pal();
+        let (sw, sh) = screen(ctx);
+        let (w, h) = (820.0, 580.0);
+        let builder = ViewportBuilder::default()
+            .with_title("Monet settings")
+            .with_visible(false)
+            .with_resizable(false)
+            .with_inner_size([w, h])
+            .with_position([(sw - w) / 2.0, (sh - h) / 2.0]);
+        let mut page = self.settings_win.unwrap_or(0);
+        let mut look = self.look.clone();
+        let mut close = false;
+        let mut out = crate::settings::Out::default();
+        let lib = self.library.snapshot();
+        let vals = (self.config_autohide.clone(), self.island_autohide, self.claude_activity);
+        let wall = self.wall_seed;
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-settings"), builder, |vui, _| {
+            let ctx = vui.ctx().clone();
+            show_when_ready(&ctx);
+            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
+                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, claude_activity: vals.2, library: &lib };
+                out = crate::settings::show(ui, &p, &mut page, &mut look, wall, &v);
+            });
+        });
+        self.settings_win = if close { None } else { Some(page) };
+        if out.look_changed && look != self.look {
+            self.look = look;
+            self.look.save();
+            self.restyle();
+        }
+        let mut c = apps::load_config();
+        let mut dirty = false;
+        if let Some(a) = out.autohide {
+            c.autohide = a.clone();
+            self.config_autohide = a;
+            dirty = true;
+        }
+        if let Some(a) = out.island_autohide {
+            c.island_autohide = a;
+            self.island_autohide = a;
+            dirty = true;
+        }
+        if let Some(a) = out.claude_activity {
+            c.claude_activity = a;
+            self.claude_activity = a;
+            dirty = true;
+        }
+        if out.reset_island {
+            c.island_x = 0.0;
+            self.island_x = 0.0;
+            dirty = true;
+        }
+        if dirty {
+            apps::save_config(&c);
+        }
+        if out.windows_settings {
+            shell::open("ms-settings:");
+        }
+        for cmd in out.lib {
+            self.library.send(cmd);
         }
     }
 
@@ -2207,6 +2304,9 @@ impl App {
                                 apps::focus_window(h);
                             }
                         }
+                        C::MonetSettings => {
+                            self.settings_win = Some(0);
+                        }
                         C::EditSnippets => {
                             if let Some(p) = crate::emoji::snippets::ensure_file() {
                                 let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
@@ -2491,6 +2591,10 @@ impl App {
             }
             if o.windows_settings {
                 shell::open("ms-settings:");
+                close = true;
+            }
+            if o.all_settings {
+                self.settings_win = Some(0);
                 close = true;
             }
             if o.look_changed && look != self.look {

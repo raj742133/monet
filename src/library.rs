@@ -33,6 +33,8 @@ pub enum Cmd {
     Load,
     Import(PathBuf),
     SignOut,
+    /// Google sign-in in a browser window (wired up in `signin`).
+    SignIn,
     Open(String, String),
     Close,
 }
@@ -85,6 +87,23 @@ impl Library {
                                 });
                             }
                             Err(e) => set(&|s| s.status = Status::Failed(format!("Couldn't read the cookies file: {e}"))),
+                        }
+                    }
+                    Cmd::SignIn => {
+                        set(&|s| s.status = Status::Loading);
+                        let r = crate::signin::run();
+                        match r {
+                            Ok(()) => {
+                                let lib = ytm::library();
+                                set(&|s| match &lib {
+                                    Ok(l) => {
+                                        s.lib = l.clone();
+                                        s.status = Status::Ready;
+                                    }
+                                    Err(e) => s.status = Status::Failed(e.clone()),
+                                });
+                            }
+                            Err(e) => set(&|s| s.status = Status::Failed(e.clone())),
                         }
                     }
                     Cmd::SignOut => {

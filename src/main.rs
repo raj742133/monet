@@ -18,6 +18,8 @@ mod media;
 mod motion;
 mod preview;
 mod notifications;
+mod settings;
+mod signin;
 mod shade;
 mod shell;
 mod system;

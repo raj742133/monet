@@ -106,6 +106,7 @@ pub enum Command {
     Style,
     ClearClipboard,
     EditSnippets,
+    MonetSettings,
     /// Snap the window that was in front when the launcher opened.
     Snap(crate::shell::Layout),
 }
@@ -124,7 +125,8 @@ pub const MODES: [(Mode, &str, char); 4] = [(Mode::All, "All", '\u{E71D}'), (Mod
 
 use crate::shell::Layout as L;
 
-const COMMANDS: [(&str, &str, Command, char); 25] = [
+const COMMANDS: [(&str, &str, Command, char); 26] = [
+    ("monet settings preferences options theme dock island", "Monet settings", Command::MonetSettings, '\u{E713}'),
     ("snap window left half", "Snap window: left half", Command::Snap(L::Left), '\u{E7F4}'),
     ("snap window right half", "Snap window: right half", Command::Snap(L::Right), '\u{E7F4}'),
     ("snap window maximize maximise full", "Snap window: maximise", Command::Snap(L::Maximize), '\u{E740}'),

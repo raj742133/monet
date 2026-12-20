@@ -492,7 +492,7 @@ fn swatch(ui: &mut egui::Ui, c: Pos2, r: f32, cols: (Color32, Color32, Color32),
 }
 
 /// Segmented chips; returns the newly picked value.
-fn chips(ui: &mut egui::Ui, p: &Palette, options: &[(&str, &str)], current: &str, id: &str) -> Option<String> {
+pub(crate) fn chips(ui: &mut egui::Ui, p: &Palette, options: &[(&str, &str)], current: &str, id: &str) -> Option<String> {
     let width = ui.available_width();
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::hover());
     let gap = 4.0;
@@ -515,7 +515,7 @@ fn chips(ui: &mut egui::Ui, p: &Palette, options: &[(&str, &str)], current: &str
     out
 }
 
-fn section(ui: &mut egui::Ui, p: &Palette, title: &str) {
+pub(crate) fn section(ui: &mut egui::Ui, p: &Palette, title: &str) {
     ui.add_space(14.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
     ui.painter().text(r.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, title, medium(13.0), p.primary);
@@ -529,17 +529,26 @@ pub struct SettingsOut {
     pub autohide: Option<String>,
     pub back: bool,
     pub windows_settings: bool,
+    pub all_settings: bool,
 }
 
 /// "Wallpaper & style" for Monet: colour, scheme style, light/dark, app icon
 /// style and dock behaviour.
 pub fn settings_sheet(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look, autohide: &str, wall: Option<material_colors::color::Argb>) -> SettingsOut {
+    settings_body(ui, p, look, autohide, wall, false)
+}
+
+/// The same controls; `embedded` drops the sheet's own title bar (used inside
+/// the settings window, which has one).
+pub fn settings_body(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look, autohide: &str, wall: Option<material_colors::color::Argb>, embedded: bool) -> SettingsOut {
     use crate::theme;
     let mut out = SettingsOut::default();
     let width = ui.available_width();
-    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
-    ui.painter().text(head.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Wallpaper & style", bold(22.0), p.on_surface);
-    out.back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("st-close")).clicked();
+    if !embedded {
+        let (head, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+        ui.painter().text(head.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Wallpaper & style", bold(22.0), p.on_surface);
+        out.back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("st-close")).clicked();
+    }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // Leave a lane for the scroll bar.
@@ -599,6 +608,17 @@ pub fn settings_sheet(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look
             out.autohide = Some(v);
         }
         ui.add_space(18.0);
+        if !embedded {
+            let (b, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
+            ui.painter().rect_filled(b, radius(26.0), p.primary_container);
+            ui.painter().text(b.left_center() + Vec2::new(26.0, 0.0), Align2::CENTER_CENTER, "\u{E713}", icon(16.0), p.on_primary_container);
+            ui.painter().text(b.left_center() + Vec2::new(48.0, 0.0), Align2::LEFT_CENTER, "All Monet settings", medium(14.0), p.on_primary_container);
+            ui.painter().text(b.right_center() - Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, "\u{E8A7}", icon(12.0), p.on_primary_container);
+            if resp.clicked() {
+                out.all_settings = true;
+            }
+            ui.add_space(10.0);
+        }
         let (b, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
         ui.painter().rect_filled(b, radius(26.0), if resp.hovered() { mix(p.container_highest, p.on_surface, 0.06) } else { p.container_highest });
         ui.painter().text(b.left_center() + Vec2::new(26.0, 0.0), Align2::CENTER_CENTER, "\u{E713}", icon(16.0), p.on_surface);

@@ -56,6 +56,19 @@ pub struct Config {
     /// App icons: "original", "squircle" or "themed" (Material You monochrome).
     #[serde(default = "default_icons")]
     pub icon_style: String,
+    /// The island stays out of the way unless something is live.
+    #[serde(default = "yes")]
+    pub island_autohide: bool,
+    /// Horizontal offset of the island from the screen centre, in points.
+    #[serde(default)]
+    pub island_x: f32,
+    /// Show what Claude Code is working on in the island.
+    #[serde(default = "yes")]
+    pub claude_activity: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_source() -> String {
@@ -91,6 +104,9 @@ pub fn load_config() -> Config {
         theme_style: default_style(),
         theme_mode: default_mode(),
         icon_style: default_icons(),
+        island_autohide: true,
+        island_x: 0.0,
+        claude_activity: true,
     })
 }
 
