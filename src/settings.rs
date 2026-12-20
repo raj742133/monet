@@ -127,6 +127,8 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                     if button(ui, p, "Sign out", false) {
                         out.lib.push(library::Cmd::SignOut);
                     }
+                } else if matches!(v.library.status, Status::Loading) {
+                    ui.label(egui::RichText::new("Finish signing in in the browser window that opened.").font(text(12.5)).color(p.primary));
                 } else if button(ui, p, "Sign in with Google", true) {
                     out.lib.push(library::Cmd::SignIn);
                 }

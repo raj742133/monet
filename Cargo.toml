@@ -9,6 +9,7 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 material-colors = { version = "0.4", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-native-roots", "userdata"] }

@@ -673,7 +673,7 @@ fn library(ui: &mut egui::Ui, p: &Palette, area: Rect, tab: &mut u8, st: &crate:
     match &st.status {
         Status::Unknown | Status::Loading => {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Loading your library…").color(GREY));
+            ui.label(egui::RichText::new("Loading your library… (if a sign-in window is open, finish there)").color(GREY));
         }
         Status::SignedOut | Status::Failed(_) => {
             ui.add_space(4.0);
@@ -683,30 +683,14 @@ fn library(ui: &mut egui::Ui, p: &Palette, area: Rect, tab: &mut u8, st: &crate:
                 ui.label(egui::RichText::new(e).font(text(12.0)).color(p.error));
                 ui.add_space(4.0);
             }
-            for (n, line) in [
-                "Open music.youtube.com in a private window and sign in.",
-                "Export its cookies with a cookies.txt extension to Downloads.",
-                "Close the private window, then press Import.",
-            ]
-            .iter()
-            .enumerate()
-            {
-                ui.label(egui::RichText::new(format!("{}.  {line}", n + 1)).font(text(12.5)).color(GREY));
-            }
-            ui.add_space(8.0);
-            let found = crate::ytm::find_cookie_file();
-            let label = if found.is_some() { "Import cookies from Downloads" } else { "No cookies.txt in Downloads yet" };
-            let btn = egui::Button::new(egui::RichText::new(label).color(if found.is_some() { p.on_primary } else { GREY }))
-                .fill(if found.is_some() { p.primary } else { DIM })
-                .corner_radius(18)
-                .min_size(Vec2::new(0.0, 34.0));
-            if ui.add_enabled(found.is_some(), btn).clicked()
-                && let Some(path) = found
-            {
-                lib_send.push(L::Import(path));
+            ui.label(egui::RichText::new("Sign in with Google to see your liked songs, playlists and history.").font(text(12.5)).color(GREY));
+            ui.add_space(10.0);
+            let btn = egui::Button::new(egui::RichText::new("Sign in with Google").color(p.on_primary)).fill(p.primary).corner_radius(18).min_size(Vec2::new(0.0, 34.0));
+            if ui.add(btn).clicked() {
+                lib_send.push(L::SignIn);
             }
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Stored encrypted for your Windows account only.").font(text(11.0)).color(GREY));
+            ui.label(egui::RichText::new("A browser window opens; you sign in there. Stored encrypted for your Windows account only.").font(text(11.0)).color(GREY));
         }
         Status::Ready => {
             if let Some((_, name, tracks)) = &st.open {
