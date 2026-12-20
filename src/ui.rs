@@ -210,6 +210,8 @@ struct Island {
     armed: bool,
     passthrough: bool,
     top_since: Option<Instant>,
+    /// When the pointer started resting on the pill.
+    over_since: Option<Instant>,
     /// Dragging the island: pointer x and the island's offset when it began.
     drag: Option<(f32, f32)>,
 }
@@ -270,7 +272,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None, drag: None },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None, over_since: None, drag: None },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -1095,11 +1097,17 @@ impl App {
         let since = if on_edge { *self.island.top_since.get_or_insert_with(Instant::now) } else { self.island.top_since = None; Instant::now() };
         let at_top = on_edge && since.elapsed() > Duration::from_millis(250);
         let over = pill.expand(6.0).contains(Pos2::new(cx, cy)) || on_bubble;
+        // Resting on the pill for a moment also grabs it (a quick pass over a
+        // browser tab does not), so a live pill can always be opened.
+        let dwelled = if over { self.island.over_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(450) } else { self.island.over_since = None; false };
+        if over && !dwelled {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0 || claude_note.is_some() || claude_run.is_some();
         let file_drag = over && shell::left_button_down() && !self.island.armed;
-        self.island.armed = at_top || self.island.expanded || self.island.drag.is_some() || (self.island.armed && over);
+        self.island.armed = at_top || (dwelled && live) || self.island.expanded || self.island.drag.is_some() || (self.island.armed && over);
         // Show for what is live now (music playing, a running timer, an
         // event); otherwise stay out of the way until the top edge is touched.
-        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0 || claude_note.is_some() || claude_run.is_some();
         let show = live || self.island.armed || file_drag || !self.island_autohide;
         let vis = crate::motion::spring(ctx, Id::new("island_vis"), if show { 1.0 } else { 0.0 }, crate::motion::DEFAULT).clamp(-0.1, 1.1);
         let lift = ((1.0 - vis) * (h + 14.0)).round();
