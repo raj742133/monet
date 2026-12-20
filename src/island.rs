@@ -10,6 +10,7 @@ use std::{
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2};
 
+
 use crate::{
     live::{self, Stats, Weather},
     media::{Cmd, NowPlaying, Search},
@@ -792,4 +793,62 @@ pub fn claude_row(ui: &mut egui::Ui, p: &Palette, r: Rect, u: &crate::claude::Us
     }
     let resp = ui.interact(r, Id::new("claude-row"), Sense::hover());
     resp.on_hover_text("Tokens Claude Code used (input, output and cache writes), read from its local logs. The bar compares this 5-hour session with your busiest one this week; Anthropic's plan limits are not public.");
+}
+
+
+/// The things the collapsed island can be busy with, in priority order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Download { chromium: bool },
+    Claude,
+    Timer,
+    Media,
+}
+
+fn disc(points: usize, c: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
+    let mut v = vec![c];
+    for i in 0..=points {
+        v.push(c + Vec2::angled(from + (to - from) * i as f32 / points as f32) * r);
+    }
+    v
+}
+
+/// Claude's mark: a clay-orange starburst of tapered rays.
+pub fn logo_claude(painter: &egui::Painter, c: Pos2, r: f32, glow: f32) {
+    let clay = Color32::from_rgb(0xD9, 0x77, 0x57).gamma_multiply(glow.clamp(0.4, 1.0));
+    let lens = [1.0, 0.72, 0.95, 0.66, 0.9, 0.78, 1.0, 0.7, 0.92, 0.68, 0.96, 0.75];
+    for (k, len) in lens.iter().enumerate() {
+        let a = k as f32 * TAU / lens.len() as f32 - PI / 2.0;
+        let d = Vec2::angled(a);
+        painter.line_segment([c + d * r * 0.16, c + d * r * *len], Stroke::new((r * 0.21).max(1.2), clay));
+    }
+}
+
+/// Chrome's mark: red, green and yellow thirds around a blue eye.
+pub fn logo_chrome(painter: &egui::Painter, c: Pos2, r: f32) {
+    let third = TAU / 3.0;
+    let start = -PI / 2.0 - third / 2.0;
+    for (k, col) in [Color32::from_rgb(0xEA, 0x43, 0x35), Color32::from_rgb(0xFB, 0xBC, 0x05), Color32::from_rgb(0x34, 0xA8, 0x53)].into_iter().enumerate() {
+        let from = start + third * k as f32;
+        painter.add(Shape::convex_polygon(disc(18, c, r, from, from + third), col, Stroke::NONE));
+    }
+    painter.circle_filled(c, r * 0.5, Color32::WHITE);
+    painter.circle_filled(c, r * 0.4, Color32::from_rgb(0x42, 0x85, 0xF4));
+}
+
+/// A plain download mark for browsers without a logo here.
+pub fn logo_download(painter: &egui::Painter, c: Pos2, r: f32, p: &Palette) {
+    painter.circle_filled(c, r, p.primary);
+    painter.text(c, Align2::CENTER_CENTER, "\u{E896}", icon(r * 1.1), p.on_primary);
+}
+
+/// An arc around a centre: progress rings on the bubbles.
+pub fn arc(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, width: f32, col: Color32) {
+    let frac = frac.clamp(0.0, 1.0);
+    if frac <= 0.001 {
+        return;
+    }
+    let n = (48.0 * frac).ceil() as usize + 1;
+    let pts: Vec<Pos2> = (0..n).map(|k| c + Vec2::angled(-PI / 2.0 + TAU * frac * k as f32 / (n - 1) as f32) * r).collect();
+    painter.add(Shape::line(pts, Stroke::new(width, col)));
 }

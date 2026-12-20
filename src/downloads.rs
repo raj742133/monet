@@ -126,6 +126,8 @@ pub struct Progress {
     pub speed: f64,
     /// How many more are running alongside this one.
     pub others: usize,
+    /// A Chrome/Chromium partial (`.crdownload`).
+    pub chromium: bool,
 }
 
 /// Follows partial files in Downloads between polls.
@@ -170,7 +172,7 @@ impl Watch {
                 entry.1 = now;
             }
             if best.as_ref().is_none_or(|b| f.size > b.size) {
-                best = Some(Progress { name: final_name(&f.name), size: f.size, speed: entry.2, others: 0 });
+                best = Some(Progress { name: final_name(&f.name), size: f.size, speed: entry.2, others: 0, chromium: f.name.to_lowercase().ends_with(".crdownload") });
             }
         }
         if let Some(b) = best.as_mut() {

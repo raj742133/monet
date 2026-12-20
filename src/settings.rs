@@ -64,7 +64,15 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
     ui.painter().rect_filled(full, CornerRadius::ZERO, p.surface);
     let side = Rect::from_min_max(full.min, Pos2::new(full.left() + 210.0, full.bottom()));
     ui.painter().rect_filled(side, CornerRadius::ZERO, p.container_low);
-    ui.painter().text(side.left_top() + Vec2::new(24.0, 28.0), Align2::LEFT_CENTER, "Monet", bold(22.0), p.on_surface);
+    let logo = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("monet-logo")));
+    let logo = logo.unwrap_or_else(|| {
+        let ic = crate::ui::app_icon();
+        let t = ui.ctx().load_texture("monet-logo", egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba), egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("monet-logo"), t.clone()));
+        t
+    });
+    egui::Image::new(&logo).paint_at(ui, Rect::from_center_size(side.left_top() + Vec2::new(40.0, 28.0), Vec2::splat(32.0)));
+    ui.painter().text(side.left_top() + Vec2::new(64.0, 28.0), Align2::LEFT_CENTER, "Monet", bold(22.0), p.on_surface);
     for (i, (glyph, name)) in PAGES.iter().enumerate() {
         let rect = Rect::from_min_size(Pos2::new(side.left() + 12.0, side.top() + 64.0 + i as f32 * 48.0), Vec2::new(side.width() - 24.0, 42.0));
         let resp = ui.interact(rect, Id::new(("set-page", i)), Sense::click());

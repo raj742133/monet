@@ -22,7 +22,7 @@ pub const DOCK_H: f32 = 118.0;
 /// Transparent, click-through room above the bar for its menus.
 const MENU_ROOM: f32 = 300.0;
 /// The island's fixed window: room for the largest expanded page.
-const ISLAND_W: f32 = 500.0;
+const ISLAND_W: f32 = 560.0;
 const ISLAND_H: f32 = 470.0;
 pub const DOCK_MAX_W: f32 = 1100.0;
 const ICON: f32 = 46.0;
@@ -1011,6 +1011,25 @@ impl App {
         }
         let claude_note = self.claude_note.clone();
         let claude_run = act.running.then_some(act);
+        // Everything the island is busy with, in priority order: the first is
+        // the main pill, up to two more ride beside it as round bubbles (as on
+        // Apple's and OnePlus' islands).
+        let mut acts: Vec<isl::Act> = Vec::new();
+        if dl_done.is_some() || dl_now.is_some() {
+            acts.push(isl::Act::Download { chromium: dl_now.as_ref().is_none_or(|d| d.chromium) });
+        }
+        if claude_note.is_some() || claude_run.is_some() {
+            acts.push(isl::Act::Claude);
+        }
+        if timer.is_some() {
+            acts.push(isl::Act::Timer);
+        }
+        if now.active {
+            acts.push(isl::Act::Media);
+        }
+        let transient = hud.is_some() || heads.is_some() || alert.is_some();
+        let bubbles: Vec<isl::Act> = if transient || expanded { Vec::new() } else { acts.iter().skip(1).take(2).copied().collect() };
+        let mut bubble_click: Option<isl::Act> = None;
         let mut open_shade = false;
         let mut open_settings = false;
         let (mut drag_started, mut drag_moved, mut drag_stopped) = (false, false, false);
@@ -1070,10 +1089,12 @@ impl App {
         let pill = Rect::from_min_size(Pos2::new(win.center().x - w / 2.0, 6.0), Vec2::new(w, h));
         // Resting on the top edge for a moment (a quick flick up to a
         // browser tab does not count).
+        let bubble_c: Vec<Pos2> = (0..bubbles.len()).map(|i| Pos2::new(pill.right() + 8.0 + 19.0 + i as f32 * 44.0, pill.center().y)).collect();
+        let on_bubble = bubble_c.iter().any(|b| (*b - Pos2::new(cx, cy)).length() < 24.0);
         let on_edge = cy <= 2.0 && cx >= pill.left() - 80.0 && cx <= pill.right() + 80.0;
         let since = if on_edge { *self.island.top_since.get_or_insert_with(Instant::now) } else { self.island.top_since = None; Instant::now() };
         let at_top = on_edge && since.elapsed() > Duration::from_millis(250);
-        let over = pill.expand(6.0).contains(Pos2::new(cx, cy));
+        let over = pill.expand(6.0).contains(Pos2::new(cx, cy)) || on_bubble;
         let file_drag = over && shell::left_button_down() && !self.island.armed;
         self.island.armed = at_top || self.island.expanded || self.island.drag.is_some() || (self.island.armed && over);
         // Show for what is live now (music playing, a running timer, an
@@ -1152,6 +1173,59 @@ impl App {
                 ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(ISLAND_W, ISLAND_H)));
                 let radius = (collapsed_h / 2.0 + (32.0 - collapsed_h / 2.0) * ease) as u8;
                 ui.painter().rect_filled(r, CornerRadius::same(radius), Color32::BLACK);
+                let to_local = Vec2::new(-win.left(), -lift);
+                for (i, act) in bubbles.iter().enumerate() {
+                    let c = bubble_c[i] + to_local;
+                    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(42.0)), Id::new(("island-bubble", i)), Sense::click());
+                    ui.painter().circle_filled(c, 19.0 + if resp.hovered() { 1.5 } else { 0.0 }, Color32::BLACK);
+                    let t = ctx.input(|i| i.time) as f32;
+                    match act {
+                        isl::Act::Claude => {
+                            let frac = claude_run.as_ref().and_then(|a| a.typical.map(|ty| a.elapsed as f32 / ty.max(1) as f32));
+                            isl::logo_claude(ui.painter(), c, 10.5, 0.7 + 0.3 * (t * 3.0).sin());
+                            match (frac, claude_note.is_some()) {
+                                (_, true) => isl::arc(ui.painter(), c, 17.0, 1.0, 2.0, Color32::from_rgb(0x8B, 0xE0, 0x8A)),
+                                (Some(f), _) => isl::arc(ui.painter(), c, 17.0, f, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
+                                _ => isl::arc(ui.painter(), c, 17.0, 0.25, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
+                            }
+                        }
+                        isl::Act::Download { chromium } => {
+                            if *chromium {
+                                isl::logo_chrome(ui.painter(), c, 10.0);
+                            } else {
+                                isl::logo_download(ui.painter(), c, 10.0, &p);
+                            }
+                            let spin = t * 4.0;
+                            let pts: Vec<Pos2> = (0..16).map(|k| c + Vec2::angled(spin + k as f32 * 0.1) * 17.0).collect();
+                            ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.primary)));
+                        }
+                        isl::Act::Timer => {
+                            if let Some(tm) = timer {
+                                isl::ring(ui.painter(), c, 16.0, 3.0, 1.0 - tm.progress(), p.primary, Color32::from_gray(50));
+                            }
+                            ui.painter().text(c, Align2::CENTER_CENTER, "\u{E916}", crate::shade::icon(12.0), p.primary);
+                        }
+                        isl::Act::Media => {
+                            match covers.1.as_ref() {
+                                Some(tex) => {
+                                    egui::Image::new(tex).corner_radius(13).paint_at(ui, Rect::from_center_size(c, Vec2::splat(26.0)));
+                                }
+                                None => {
+                                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{E8D6}", crate::shade::icon(14.0), p.primary);
+                                }
+                            }
+                            if now.duration > 0.0 {
+                                isl::arc(ui.painter(), c, 17.0, now.position_now() / now.duration, 2.0, p.primary);
+                            }
+                        }
+                    }
+                    if resp.clicked() {
+                        bubble_click = Some(*act);
+                    }
+                }
+                if !bubbles.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
                 let bg = ui.interact(r, Id::new("island_bg"), Sense::click_and_drag());
                 drag_started |= bg.drag_started();
                 drag_moved |= bg.dragged();
@@ -1286,12 +1360,17 @@ impl App {
                 } else if let Some(d) = dl_now.as_ref() {
                     // In progress: an indeterminate ring (browsers keep the total
                     // to themselves), the name, and size and speed.
-                    let c = Pos2::new(r.left() + 22.0, r.center().y);
+                    let c = Pos2::new(r.left() + 25.0, r.center().y);
                     let spin = ctx.input(|i| i.time) as f32 * 4.0;
-                    ui.painter().circle_stroke(c, 9.0, Stroke::new(3.0, Color32::from_gray(55)));
-                    let pts: Vec<Pos2> = (0..20).map(|k| c + Vec2::angled(spin + k as f32 * 0.09) * 9.0).collect();
-                    ui.painter().add(egui::Shape::line(pts, Stroke::new(3.0, p.primary)));
-                    ui.painter().text(Pos2::new(c.x + 20.0, r.center().y), Align2::LEFT_CENTER, clip(&d.name, 20), crate::shade::medium(12.5), Color32::WHITE);
+                    if d.chromium {
+                        crate::island::logo_chrome(ui.painter(), c, 9.0);
+                    } else {
+                        crate::island::logo_download(ui.painter(), c, 9.0, &p);
+                    }
+                    ui.painter().circle_stroke(c, 13.0, Stroke::new(2.0, Color32::from_gray(45)));
+                    let pts: Vec<Pos2> = (0..20).map(|k| c + Vec2::angled(spin + k as f32 * 0.09) * 13.0).collect();
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.5, p.primary)));
+                    ui.painter().text(Pos2::new(c.x + 24.0, r.center().y), Align2::LEFT_CENTER, clip(&d.name, 18), crate::shade::medium(12.5), Color32::WHITE);
                     let mut stat = crate::downloads::size_text(d.size);
                     if d.speed > 1000.0 {
                         stat = format!("{stat} · {}/s", crate::downloads::size_text(d.speed as u64));
@@ -1304,8 +1383,9 @@ impl App {
                 } else if let Some((proj, secs, _)) = claude_note.as_ref() {
                     // Claude finished a run.
                     let c = Pos2::new(r.left() + 26.0, r.center().y);
-                    ui.painter().circle_filled(c, 14.0, Color32::from_rgb(0xD9, 0x77, 0x57));
-                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{2713}", crate::shade::bold(15.0), Color32::WHITE);
+                    crate::island::logo_claude(ui.painter(), c, 13.0, 1.0);
+                    ui.painter().circle_filled(c + Vec2::new(10.0, 10.0), 7.0, Color32::from_rgb(0x3D, 0xA5, 0x5D));
+                    ui.painter().text(c + Vec2::new(10.0, 10.0), Align2::CENTER_CENTER, "\u{E73E}", crate::shade::icon(8.0), Color32::WHITE);
                     ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Claude finished", crate::shade::text(11.0), Color32::from_rgb(0xE8, 0x9A, 0x7C));
                     ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y + 8.0), Align2::LEFT_CENTER, clip(proj, 26), crate::shade::medium(13.0), Color32::WHITE);
                     ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, crate::claude::duration(*secs), crate::shade::medium(13.0), Color32::WHITE);
@@ -1313,7 +1393,7 @@ impl App {
                     // Claude is working: project, time so far, and what is left.
                     let c = Pos2::new(r.left() + 20.0, r.center().y);
                     let pulse = 0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
-                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{2733}", crate::shade::bold(15.0), Color32::from_rgb(0xD9, 0x77, 0x57).gamma_multiply(pulse));
+                    crate::island::logo_claude(ui.painter(), c, 11.0, pulse);
                     ui.painter().text(Pos2::new(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, clip(&a.project, 16), crate::shade::medium(13.0), Color32::WHITE);
                     let left = a.typical.map(|t| t.saturating_sub(a.elapsed));
                     let right = match left {
@@ -1420,6 +1500,15 @@ impl App {
             // Open on what matters now.
             self.island.tab = if self.island.timer.is_some_and(|t| t.running()) { Tab::Timer } else if now.active { Tab::Media } else { self.island.tab };
         }
+        if let Some(a) = bubble_click {
+            self.island.expanded = true;
+            self.island.tab = match a {
+                isl::Act::Claude => Tab::System,
+                isl::Act::Timer => Tab::Timer,
+                isl::Act::Media => Tab::Media,
+                isl::Act::Download { .. } => Tab::Tray,
+            };
+        }
         if open_settings {
             self.settings_win = Some(0);
         }
@@ -1450,6 +1539,7 @@ impl App {
         let (w, h) = (820.0, 580.0);
         let builder = ViewportBuilder::default()
             .with_title("Monet settings")
+            .with_icon(app_icon())
             .with_visible(false)
             .with_resizable(false)
             .with_inner_size([w, h])
@@ -3142,3 +3232,13 @@ fn dot(ui: &egui::Ui, at: Pos2, count: usize, p: &Palette) {
 }
 
 
+
+
+/// Monet's icon as the window/taskbar icon.
+pub fn app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../assets/monet.png")).map(|i| i.resize(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8());
+    match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
+    }
+}
