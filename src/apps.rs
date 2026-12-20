@@ -53,7 +53,7 @@ pub struct Config {
     /// "system", "dark" or "light".
     #[serde(default = "default_mode")]
     pub theme_mode: String,
-    /// App icons: "original", "squircle" or "themed" (Material You monochrome).
+    /// App icons: "adaptive", "original", "squircle" or "themed" (Material You monochrome).
     #[serde(default = "default_icons")]
     pub icon_style: String,
     /// The island stays out of the way unless something is live.
@@ -81,7 +81,7 @@ fn default_mode() -> String {
     "system".into()
 }
 fn default_icons() -> String {
-    "squircle".into()
+    "adaptive".into()
 }
 
 fn default_autohide() -> String {

@@ -18,6 +18,7 @@ use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, TextureH
 use crate::theme::Palette;
 
 static STYLE: AtomicU8 = AtomicU8::new(0);
+static TINTS: Mutex<Option<HashMap<TextureId, Color32>>> = Mutex::new(None);
 static MASKS: Mutex<Option<HashMap<TextureId, TextureHandle>>> = Mutex::new(None);
 
 pub fn set(style: &str) {
@@ -25,6 +26,7 @@ pub fn set(style: &str) {
         match style {
             "squircle" => 1,
             "themed" => 2,
+            "adaptive" => 3,
             _ => 0,
         },
         Ordering::Relaxed,
@@ -34,12 +36,68 @@ pub fn set(style: &str) {
 /// Loads an icon texture, plus its themed mask.
 pub fn load(ctx: &egui::Context, name: &str, img: ColorImage) -> TextureHandle {
     let mask = mask_of(&img);
+    let tint = dominant(&img);
     let tex = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
     let m = ctx.load_texture(format!("{name}#mask"), mask, egui::TextureOptions::LINEAR);
     if let Ok(mut g) = MASKS.lock() {
         g.get_or_insert_with(HashMap::new).insert(tex.id(), m);
     }
+    if let Ok(mut g) = TINTS.lock() {
+        g.get_or_insert_with(HashMap::new).insert(tex.id(), tint);
+    }
     tex
+}
+
+/// The icon's own colour: the average of its opaque pixels weighted by how
+/// colourful they are, so a red logo on white gives red and not grey.
+fn dominant(img: &ColorImage) -> Color32 {
+    // A hue histogram, so a multi-coloured logo (Chrome) gives its strongest
+    // colour and not the muddy average of all of them.
+    const BINS: usize = 12;
+    let mut mass = [0.0f32; BINS];
+    let mut sum = [[0.0f32; 3]; BINS];
+    for c in img.pixels() {
+        if c.a() < 200 {
+            continue;
+        }
+        let (cr, cg, cb) = (c.r() as f32, c.g() as f32, c.b() as f32);
+        let (mx, mn) = (cr.max(cg).max(cb), cr.min(cg).min(cb));
+        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        if sat < 0.18 || mx < 50.0 {
+            continue;
+        }
+        let d = mx - mn;
+        let hue = if mx == cr { ((cg - cb) / d).rem_euclid(6.0) } else if mx == cg { (cb - cr) / d + 2.0 } else { (cr - cg) / d + 4.0 };
+        let bin = ((hue / 6.0 * BINS as f32) as usize).min(BINS - 1);
+        let w = sat * sat * (mx / 255.0);
+        mass[bin] += w;
+        sum[bin][0] += cr * w;
+        sum[bin][1] += cg * w;
+        sum[bin][2] += cb * w;
+    }
+    // The strongest hue with its neighbours.
+    let score = |b: usize| mass[b] + 0.5 * (mass[(b + 1) % BINS] + mass[(b + BINS - 1) % BINS]);
+    let best = (0..BINS).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
+    let (mut m, mut r, mut g, mut b) = (0.0, 0.0, 0.0, 0.0);
+    for k in [(best + BINS - 1) % BINS, best, (best + 1) % BINS] {
+        m += mass[k];
+        r += sum[k][0];
+        g += sum[k][1];
+        b += sum[k][2];
+    }
+    if m <= 0.0001 {
+        return Color32::from_gray(128);
+    }
+    Color32::from_rgb((r / m) as u8, (g / m) as u8, (b / m) as u8)
+}
+
+fn tint_for(tex: &TextureHandle) -> Color32 {
+    TINTS.lock().ok().and_then(|g| g.as_ref()?.get(&tex.id()).copied()).unwrap_or(Color32::from_gray(128))
+}
+
+fn mixc(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
 fn mask_for(tex: &TextureHandle) -> Option<TextureHandle> {
@@ -90,6 +148,24 @@ pub fn paint(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, p: &Palet
             let r = rect.shrink(rect.width() * 0.02);
             painter.rect_filled(r, CornerRadius::same((r.width() * 0.3) as u8), p.container_highest);
             painter.image(tex.id(), Rect::from_center_size(r.center(), r.size() * 0.66), uv, Color32::WHITE);
+        }
+        3 => {
+            // ChromeOS / One UI style: each app keeps its own colour on a
+            // squircle plate that is a soft tone of that colour, lifted by a
+            // gentle gradient and a highlight along the top.
+            let r = rect.shrink(rect.width() * 0.02);
+            let tint = tint_for(tex);
+            let dark = p.surface.r() < 128;
+            let base = if dark { mixc(p.container_highest, tint, 0.34) } else { mixc(Color32::WHITE, tint, 0.2) };
+            let top = if dark { mixc(base, Color32::WHITE, 0.1) } else { mixc(base, Color32::WHITE, 0.55) };
+            let radius = CornerRadius::same((r.width() * 0.32) as u8);
+            painter.rect_filled(r.translate(egui::vec2(0.0, r.height() * 0.025)), radius, Color32::from_black_alpha(if dark { 70 } else { 28 }));
+            painter.rect_filled(r, radius, base);
+            // The lighter top half, as a rounded cap.
+            let cap = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + r.height() * 0.55));
+            painter.rect_filled(cap.shrink(r.width() * 0.01), CornerRadius { nw: radius.nw, ne: radius.ne, sw: (r.width() * 0.2) as u8, se: (r.width() * 0.2) as u8 }, top.gamma_multiply(0.55));
+            painter.rect_stroke(r, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })), egui::StrokeKind::Inside);
+            painter.image(tex.id(), Rect::from_center_size(r.center(), r.size() * 0.64), uv, Color32::WHITE);
         }
         2 => {
             let r = rect.shrink(rect.width() * 0.02);

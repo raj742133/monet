@@ -599,7 +599,7 @@ pub fn settings_body(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look,
             out.look_changed = true;
         }
         section(ui, p, "App icons");
-        if let Some(v) = chips(ui, p, &[("original", "Original"), ("squircle", "Squircle"), ("themed", "Themed")], &look.icons, "icons") {
+        if let Some(v) = chips(ui, p, &[("adaptive", "Adaptive"), ("original", "Original"), ("squircle", "Squircle"), ("themed", "Themed")], &look.icons, "icons") {
             look.icons = v;
             out.look_changed = true;
         }
