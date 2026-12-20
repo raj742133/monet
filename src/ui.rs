@@ -524,6 +524,18 @@ fn debug_log(line: &str) {
 
 /// Moves and resizes a viewport only when its geometry changes: every such
 /// command makes the window send events back, which would repaint forever.
+/// New transient windows start hidden and are shown once their first frames
+/// are painted: a transparent window shown earlier flashes white for a
+/// moment before the first frame lands.
+fn show_when_ready(ctx: &egui::Context) {
+    let n = ctx.cumulative_pass_nr();
+    if n < 3 {
+        ctx.request_repaint();
+    } else if n == 3 {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    }
+}
+
 fn place(ctx: &egui::Context, key: &str, pos: Pos2, size: Option<Vec2>) {
     let id = Id::new(("place", key));
     let new = (pos.x.round() as i32, pos.y.round() as i32, size.map(|s| (s.x.round() as i32, s.y.round() as i32)));
@@ -1560,6 +1572,7 @@ impl App {
         let y = sh - DOCK_H - h + 18.0;
         let builder = ViewportBuilder::default()
             .with_title("Monet downloads")
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -1577,6 +1590,7 @@ impl App {
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-downloads"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet downloads");
+            show_when_ready(vui.ctx());
             place(&ctx, "downloads", Pos2::new(x, y), Some(Vec2::new(w, h)));
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
@@ -1703,6 +1717,7 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(33));
         let builder = ViewportBuilder::default()
             .with_title("Monet previews")
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -1719,6 +1734,7 @@ impl App {
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-previews"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet previews");
+            show_when_ready(vui.ctx());
             shell::make_noactivate("Monet previews");
             place(&ctx, "previews", Pos2::new(x, y), Some(Vec2::new(w, h)));
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
@@ -1801,6 +1817,7 @@ impl App {
         let rise = ((1.0 - enter) * 40.0).round();
         let builder = ViewportBuilder::default()
             .with_title("Monet launcher")
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -1828,6 +1845,7 @@ impl App {
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-launcher"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet launcher");
+            show_when_ready(vui.ctx());
             place(&ctx, "launcher", Pos2::new((sw - w) / 2.0, y), None);
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
@@ -2263,6 +2281,7 @@ impl App {
         let mut send: Vec<Cmd> = Vec::new();
         let builder = ViewportBuilder::default()
             .with_title("Monet notifications")
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -2306,6 +2325,7 @@ impl App {
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-panel"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet notifications");
+            show_when_ready(vui.ctx());
             let ctx = &ctx;
             place(ctx, "shade", Pos2::new(x, 12.0), Some(Vec2::new(w + 8.0, h)));
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {

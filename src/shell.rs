@@ -367,7 +367,21 @@ unsafe extern "system" fn no_frame_proc(
     _id: usize,
     _data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::{Foundation::LRESULT, UI::{Shell::DefSubclassProc, WindowsAndMessaging::WM_NCCALCSIZE}};
+    use windows::Win32::{
+        Foundation::LRESULT,
+        UI::{
+            Shell::DefSubclassProc,
+            WindowsAndMessaging::{GWL_STYLE, STYLESTRUCT, WM_NCCALCSIZE, WM_STYLECHANGING, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME},
+        },
+    };
+    // winit re-applies the caption/frame style whenever a window is shown:
+    // refuse it, or a title bar flashes for a frame.
+    if msg == WM_STYLECHANGING && wp.0 as i32 == GWL_STYLE.0 && lp.0 != 0 {
+        // SAFETY: for this message lParam points to a STYLESTRUCT.
+        let st = unsafe { &mut *(lp.0 as *mut STYLESTRUCT) };
+        let frame = (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME).0;
+        st.styleNew = (st.styleNew & !frame) | WS_POPUP.0;
+    }
     if msg == WM_NCCALCSIZE && wp.0 != 0 {
         // Leaving the proposed rectangle as is makes the client area the window.
         return LRESULT(0);
