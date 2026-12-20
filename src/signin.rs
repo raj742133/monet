@@ -95,6 +95,7 @@ fn cookies_txt(ws: &mut tungstenite::WebSocket<TcpStream>, id: &mut u32) -> Opti
         out.push_str(&format!("{domain}\t{}\t{}\t{}\t{expires}\t{}\t{}\n", if domain.starts_with('.') { "TRUE" } else { "FALSE" }, s("path"), if secure { "TRUE" } else { "FALSE" }, s("name"), s("value")));
         count += 1;
     }
+    log(&format!("cookies: {count} google/youtube, SAPISID={sapisid}"));
     (sapisid && count > 3).then_some(out)
 }
 
@@ -117,6 +118,14 @@ impl Drop for Cleanup {
     }
 }
 
+/// A line in %TEMP%\monet-signin.log, to find out why a sign-in failed.
+pub fn log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-signin.log")) {
+        let _ = writeln!(f, "{} {msg}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    }
+}
+
 /// Opens the sign-in window and waits (up to 10 minutes) for the user.
 pub fn run() -> Result<(), String> {
     let exe = browser().ok_or("No Chrome or Edge found to sign in with.")?;
@@ -131,6 +140,7 @@ pub fn run() -> Result<(), String> {
     let mut guard = Cleanup { child, dir };
     // Wait for the debugging endpoint.
     let started = Instant::now();
+    log("browser started");
     let ws_url = loop {
         if let Some(body) = http_get(port, "/json/version")
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
@@ -154,6 +164,7 @@ pub fn run() -> Result<(), String> {
         }
         if let Some(text) = cookies_txt(&mut ws, &mut id) {
             let r = crate::ytm::import_cookies(&text);
+            log(&format!("import: {r:?}"));
             drop(ws);
             drop(guard);
             return r;

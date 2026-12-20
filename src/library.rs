@@ -77,6 +77,7 @@ impl Library {
                             Ok(()) => {
                                 set(&|s| s.imported = Some(path.clone()));
                                 let lib = ytm::library();
+                                crate::signin::log(&format!("library: {}", match &lib { Ok(l) => format!("ok, {} liked", l.liked.len()), Err(e) => e.clone() }));
                                 set(&|s| match &lib {
                                     Ok(l) => {
                                         s.lib = l.clone();
@@ -103,7 +104,10 @@ impl Library {
                                     Err(e) => s.status = Status::Failed(e.clone()),
                                 });
                             }
-                            Err(e) => set(&|s| s.status = Status::Failed(e.clone())),
+                            Err(e) => {
+                                crate::signin::log(&format!("sign-in failed: {e}"));
+                                set(&|s| s.status = Status::Failed(e.clone()))
+                            }
                         }
                     }
                     Cmd::SignOut => {
