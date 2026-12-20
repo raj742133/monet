@@ -66,6 +66,10 @@ pub struct App {
     media: Media,
     library: crate::library::Library,
     claude: std::sync::Arc<std::sync::Mutex<crate::claude::Usage>>,
+    claude_act: std::sync::Arc<std::sync::Mutex<crate::claude::Activity>>,
+    /// Claude finished a run: project, seconds, when.
+    claude_note: Option<(String, u64, Instant)>,
+    claude_seen: u64,
     notes: Notifications,
     system: crate::system::System,
     live: crate::live::Live,
@@ -206,6 +210,8 @@ struct Island {
     armed: bool,
     passthrough: bool,
     top_since: Option<Instant>,
+    /// Dragging the island: pointer x and the island's offset when it began.
+    drag: Option<(f32, f32)>,
 }
 
 impl App {
@@ -238,6 +244,9 @@ impl App {
             media: Media::start(wake.clone()),
             library: crate::library::Library::start(wake.clone()),
             claude: crate::claude::start(wake.clone()),
+            claude_act: crate::claude::start_activity(wake.clone()),
+            claude_note: None,
+            claude_seen: 0,
             system: crate::system::System::start(wake.clone()),
             live: crate::live::Live::start(wake.clone()),
             notes: Notifications::start(wake),
@@ -261,7 +270,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None, drag: None },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -985,8 +994,26 @@ impl App {
         let dl_icon = dl_done.as_ref().and_then(|d| self.icon(ctx, &d.1));
         let privacy = [(stats.cam_in_use, Color32::from_rgb(0x4C, 0xD9, 0x64)), (stats.mic_in_use, Color32::from_rgb(0xFF, 0x9F, 0x0A))];
         let dots = privacy.iter().filter(|d| d.0).count() as f32;
+        // Claude Code activity (from its logs).
+        let act = if self.claude_activity { self.claude_act.lock().map(|a| a.clone()).unwrap_or_default() } else { Default::default() };
+        if let Some((proj, secs, n)) = act.finished.clone()
+            && n != self.claude_seen
+        {
+            // The first reading after start-up only records what is already done.
+            if self.claude_seen != 0 || self.started.elapsed() > Duration::from_secs(8) {
+                self.claude_note = Some((proj, secs, Instant::now()));
+                shell::chime();
+            }
+            self.claude_seen = n;
+        }
+        if self.claude_note.as_ref().is_some_and(|n| n.2.elapsed() > Duration::from_secs(9)) {
+            self.claude_note = None;
+        }
+        let claude_note = self.claude_note.clone();
+        let claude_run = act.running.then_some(act);
         let mut open_shade = false;
         let mut open_settings = false;
+        let (mut drag_started, mut drag_moved, mut drag_stopped) = (false, false, false);
         let (collapsed_w, collapsed_h) = if hud.is_some() {
             (300.0, 44.0)
         } else if heads.is_some() {
@@ -997,6 +1024,10 @@ impl App {
             (320.0, 48.0)
         } else if dl_now.is_some() {
             (330.0, 44.0)
+        } else if claude_note.is_some() {
+            (340.0, 44.0)
+        } else if claude_run.is_some() {
+            (320.0, 40.0)
         } else if timer.is_some() || now.active {
             (280.0, 38.0)
         } else {
@@ -1032,8 +1063,11 @@ impl App {
             let ppp = ctx.pixels_per_point().max(0.5);
             (cx / ppp, cy / ppp)
         };
-        let win = Rect::from_min_size(Pos2::new(((sw - ISLAND_W) / 2.0).round(), 0.0), Vec2::new(ISLAND_W, ISLAND_H));
-        let pill = Rect::from_min_size(Pos2::new((sw - w) / 2.0, 6.0), Vec2::new(w, h));
+        // Dragged sideways it stays where the user put it.
+        let max_off = ((sw - ISLAND_W) / 2.0).max(0.0);
+        let island_x = self.island_x.clamp(-max_off, max_off);
+        let win = Rect::from_min_size(Pos2::new(((sw - ISLAND_W) / 2.0 + island_x).round(), 0.0), Vec2::new(ISLAND_W, ISLAND_H));
+        let pill = Rect::from_min_size(Pos2::new(win.center().x - w / 2.0, 6.0), Vec2::new(w, h));
         // Resting on the top edge for a moment (a quick flick up to a
         // browser tab does not count).
         let on_edge = cy <= 2.0 && cx >= pill.left() - 80.0 && cx <= pill.right() + 80.0;
@@ -1041,11 +1075,11 @@ impl App {
         let at_top = on_edge && since.elapsed() > Duration::from_millis(250);
         let over = pill.expand(6.0).contains(Pos2::new(cx, cy));
         let file_drag = over && shell::left_button_down() && !self.island.armed;
-        self.island.armed = at_top || self.island.expanded || (self.island.armed && over);
+        self.island.armed = at_top || self.island.expanded || self.island.drag.is_some() || (self.island.armed && over);
         // Show for what is live now (music playing, a running timer, an
         // event); otherwise stay out of the way until the top edge is touched.
-        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0;
-        let show = live || self.island.armed || file_drag;
+        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0 || claude_note.is_some() || claude_run.is_some();
+        let show = live || self.island.armed || file_drag || !self.island_autohide;
         let vis = crate::motion::spring(ctx, Id::new("island_vis"), if show { 1.0 } else { 0.0 }, crate::motion::DEFAULT).clamp(-0.1, 1.1);
         let lift = ((1.0 - vis) * (h + 14.0)).round();
         // Over the pill without touching the top edge: it fades so the tab
@@ -1118,7 +1152,10 @@ impl App {
                 ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(ISLAND_W, ISLAND_H)));
                 let radius = (collapsed_h / 2.0 + (32.0 - collapsed_h / 2.0) * ease) as u8;
                 ui.painter().rect_filled(r, CornerRadius::same(radius), Color32::BLACK);
-                let bg = ui.interact(r, Id::new("island_bg"), Sense::click());
+                let bg = ui.interact(r, Id::new("island_bg"), Sense::click_and_drag());
+                drag_started |= bg.drag_started();
+                drag_moved |= bg.dragged();
+                drag_stopped |= bg.drag_stopped();
                 hovered = bg.hovered() || ui.rect_contains_pointer(r);
                 if bg.clicked() && !island.expanded {
                     if heads.is_some() {
@@ -1264,6 +1301,28 @@ impl App {
                     }
                     ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, stat, crate::shade::text(11.5), p.primary);
                     ctx.request_repaint_after(Duration::from_millis(33));
+                } else if let Some((proj, secs, _)) = claude_note.as_ref() {
+                    // Claude finished a run.
+                    let c = Pos2::new(r.left() + 26.0, r.center().y);
+                    ui.painter().circle_filled(c, 14.0, Color32::from_rgb(0xD9, 0x77, 0x57));
+                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{2713}", crate::shade::bold(15.0), Color32::WHITE);
+                    ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Claude finished", crate::shade::text(11.0), Color32::from_rgb(0xE8, 0x9A, 0x7C));
+                    ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y + 8.0), Align2::LEFT_CENTER, clip(proj, 26), crate::shade::medium(13.0), Color32::WHITE);
+                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, crate::claude::duration(*secs), crate::shade::medium(13.0), Color32::WHITE);
+                } else if let Some(a) = claude_run.as_ref() {
+                    // Claude is working: project, time so far, and what is left.
+                    let c = Pos2::new(r.left() + 20.0, r.center().y);
+                    let pulse = 0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
+                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{2733}", crate::shade::bold(15.0), Color32::from_rgb(0xD9, 0x77, 0x57).gamma_multiply(pulse));
+                    ui.painter().text(Pos2::new(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, clip(&a.project, 16), crate::shade::medium(13.0), Color32::WHITE);
+                    let left = a.typical.map(|t| t.saturating_sub(a.elapsed));
+                    let right = match left {
+                        Some(l) if l > 0 => format!("{} · ~{} left", crate::claude::duration(a.elapsed), crate::claude::duration(l)),
+                        Some(_) => format!("{} · running long", crate::claude::duration(a.elapsed)),
+                        None => crate::claude::duration(a.elapsed),
+                    };
+                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, right, crate::shade::text(11.5), Color32::from_rgb(0xE8, 0x9A, 0x7C));
+                    ctx.request_repaint_after(Duration::from_millis(500));
                 } else if let Some(tm) = timer {
                     let c = Pos2::new(r.left() + 22.0, r.center().y);
                     crate::island::ring(ui.painter(), c, 9.0, 3.0, 1.0 - tm.progress(), p.primary, Color32::from_gray(55));
@@ -1302,7 +1361,19 @@ impl App {
             let (cx, cy) = shell::cursor();
             let ppp = ctx.pixels_per_point().max(0.5);
             let (cx, cy) = (cx / ppp, cy / ppp);
-            hovered = interactive && cx >= (sw - w) / 2.0 - 4.0 && cx <= (sw + w) / 2.0 + 4.0 && cy <= 6.0 + h + 6.0;
+            hovered = interactive && cx >= pill.left() - 4.0 && cx <= pill.right() + 4.0 && cy <= 6.0 + h + 6.0;
+            if drag_started {
+                self.island.drag = Some((cx, island_x));
+            }
+            if drag_moved && let Some((x0, off0)) = self.island.drag {
+                self.island_x = (off0 + cx - x0).clamp(-max_off, max_off);
+                hovered = true;
+            }
+            if drag_stopped && self.island.drag.take().is_some() {
+                let mut c = apps::load_config();
+                c.island_x = self.island_x;
+                apps::save_config(&c);
+            }
         }
         if dragging && !self.island.expanded {
             self.island.expanded = true;

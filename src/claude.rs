@@ -33,6 +33,15 @@ impl Usage {
     }
 }
 
+/// "45 s", "3 min 12 s", "1 h 05 min".
+pub fn duration(s: u64) -> String {
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{} min {:02} s", s / 60, s % 60),
+        _ => format!("{} h {:02} min", s / 3600, s % 3600 / 60),
+    }
+}
+
 pub fn tokens(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
@@ -250,4 +259,143 @@ mod tests {
         r.refresh();
         println!("second pass {:?}", t.elapsed());
     }
+}
+
+/// What Claude Code is doing right now, from its logs: the project, how long
+/// this run has gone on, and how long runs in this project usually take.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Activity {
+    pub running: bool,
+    pub project: String,
+    pub elapsed: u64,
+    pub typical: Option<u64>,
+    /// The latest finished run: project, seconds, counter (changes per run).
+    pub finished: Option<(String, u64, u64)>,
+}
+
+fn runs_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Monet").join("claude_runs.json"))
+}
+
+fn load_runs() -> HashMap<String, Vec<u64>> {
+    runs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn typical(runs: &HashMap<String, Vec<u64>>, project: &str) -> Option<u64> {
+    let mut v = runs.get(project)?.clone();
+    if v.len() < 2 {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+/// The newest log: path, seconds since it was written.
+fn newest_log() -> Option<(PathBuf, u64)> {
+    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".claude").join("projects");
+    let mut best: Option<(PathBuf, SystemTime)> = None;
+    for dir in std::fs::read_dir(root).ok()?.flatten() {
+        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            let path = f.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let Ok(m) = f.metadata().and_then(|m| m.modified()) else { continue };
+            if best.as_ref().is_none_or(|b| m > b.1) {
+                best = Some((path, m));
+            }
+        }
+    }
+    let (path, m) = best?;
+    Some((path, SystemTime::now().duration_since(m).map_or(0, |d| d.as_secs())))
+}
+
+/// The project folder name and whether the last reply ended its turn, from
+/// the end of a log.
+fn tail_info(path: &PathBuf) -> (Option<String>, bool) {
+    let Ok(mut f) = File::open(path) else { return (None, false) };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let from = len.saturating_sub(96 * 1024);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return (None, false);
+    }
+    let mut buf = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut f, &mut buf);
+    let (mut cwd, mut ended) = (None, false);
+    for line in buf.split(|b| *b == b'\n').rev() {
+        if line.len() < 20 {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+        if cwd.is_none() {
+            cwd = v.get("cwd").and_then(|c| c.as_str()).and_then(|c| c.rsplit(['\\', '/']).find(|s| !s.is_empty())).map(str::to_owned);
+        }
+        // The last assistant or user record says whether the turn is over.
+        if matches!(v.get("type").and_then(|t| t.as_str()), Some("assistant" | "user")) && !ended && cwd.is_some() {
+            ended = v.get("type").and_then(|t| t.as_str()) == Some("assistant") && v.pointer("/message/stop_reason").and_then(|s| s.as_str()) == Some("end_turn");
+            break;
+        }
+    }
+    (cwd, ended)
+}
+
+pub fn start_activity(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Activity>> {
+    let out = Arc::new(Mutex::new(Activity::default()));
+    let o = out.clone();
+    let _ = thread::Builder::new().name("monet-claude-activity".into()).spawn(move || {
+        let mut runs = load_runs();
+        let mut since: Option<std::time::Instant> = None;
+        let mut counter = 0u64;
+        let mut project = String::new();
+        let mut finished: Option<(String, u64, u64)> = None;
+        loop {
+            let mut changed = false;
+            let seen = newest_log();
+            let idle = seen.as_ref().map_or(u64::MAX, |s| s.1);
+            let info = seen.as_ref().filter(|s| s.1 < 300).map(|s| tail_info(&s.0));
+            let working = idle < 20 && info.as_ref().is_some_and(|i| !i.1 || idle < 4);
+            if let (true, Some((Some(name), _))) = (working, info.as_ref()) {
+                if since.is_none() {
+                    since = Some(std::time::Instant::now() - Duration::from_secs(idle));
+                    project = name.clone();
+                }
+            } else if let Some(start) = since {
+                // Finished (turn ended) or stalled (idle for good).
+                let done = info.as_ref().is_some_and(|i| i.1) || idle >= 180;
+                if done {
+                    let secs = start.elapsed().as_secs().saturating_sub(idle.min(30));
+                    since = None;
+                    if secs >= 10 && info.as_ref().is_some_and(|i| i.1) {
+                        counter += 1;
+                        finished = Some((project.clone(), secs, counter));
+                        let v = runs.entry(project.clone()).or_default();
+                        v.push(secs);
+                        if v.len() > 20 {
+                            v.remove(0);
+                        }
+                        if let Some(p) = runs_path() {
+                            let _ = std::fs::write(p, serde_json::to_string(&runs).unwrap_or_default());
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            let now = Activity {
+                running: since.is_some(),
+                project: project.clone(),
+                elapsed: since.map_or(0, |s| s.elapsed().as_secs()),
+                typical: typical(&runs, &project),
+                finished: finished.clone(),
+            };
+            if let Ok(mut g) = o.lock()
+                && (*g != now || changed)
+            {
+                *g = now;
+                drop(g);
+                wake();
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    out
 }
