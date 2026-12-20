@@ -87,7 +87,9 @@ fn cookies_txt(ws: &mut tungstenite::WebSocket<TcpStream>, id: &mut u32) -> Opti
         if !(domain.ends_with("youtube.com") || domain.ends_with("google.com")) {
             continue;
         }
-        if s("name") == "SAPISID" {
+        // The YouTube-side session is set last, after the redirect back to
+        // music.youtube.com; importing before it exists is "not logged in".
+        if s("name") == "SAPISID" && domain.ends_with("youtube.com") {
             sapisid = true;
         }
         let secure = c.get("secure").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -165,9 +167,13 @@ pub fn run() -> Result<(), String> {
         if let Some(text) = cookies_txt(&mut ws, &mut id) {
             let r = crate::ytm::import_cookies(&text);
             log(&format!("import: {r:?}"));
-            drop(ws);
-            drop(guard);
-            return r;
+            if r.is_ok() {
+                drop(ws);
+                drop(guard);
+                return r;
+            }
+            // Not accepted yet (the session may still be settling): keep
+            // the window open and try again with fresher cookies.
         }
         if waited.elapsed() > Duration::from_secs(600) {
             return Err("Timed out waiting for sign-in.".into());
