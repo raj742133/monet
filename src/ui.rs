@@ -1506,6 +1506,10 @@ impl App {
         if out.windows_settings {
             shell::open("ms-settings:");
         }
+        if out.unhide_apps {
+            crate::launcher::unhide_all();
+            self.launcher.items = crate::launcher::scan();
+        }
         for cmd in out.lib {
             self.library.send(cmd);
         }
@@ -1975,6 +1979,8 @@ impl App {
         let mut launch: Option<PathBuf> = None;
         let mut extra_run: Option<crate::launcher::Extra> = None;
         let mut pin: Option<PathBuf> = None;
+        let mut hide_app: Option<String> = None;
+        let mut uninstall = false;
         let mut close = false;
         let mut power = false;
         let mut open_style = false;
@@ -2275,6 +2281,15 @@ impl App {
                                     pin = Some(item.path.clone());
                                     ui.close();
                                 }
+                                ui.separator();
+                                if ui.button("Remove from app drawer").clicked() {
+                                    hide_app = Some(item.name.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Uninstall…").clicked() {
+                                    uninstall = true;
+                                    ui.close();
+                                }
                             });
                         }
                         index += list.len();
@@ -2403,6 +2418,14 @@ impl App {
             save_usage(&self.usage);
             shell::open(&path.to_string_lossy());
             close = true;
+        }
+        if let Some(name) = hide_app {
+            crate::launcher::hide(&name);
+            self.launcher.items = crate::launcher::scan();
+        }
+        if uninstall {
+            // Windows' own Installed apps list does the uninstalling.
+            shell::open("ms-settings:appsfeatures");
         }
         if let Some(exe) = pin.and_then(|lnk| apps::lnk_target(&lnk))
             && !self.pins.contains(&exe)

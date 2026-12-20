@@ -31,6 +31,7 @@ pub struct Out {
     pub island_autohide: Option<bool>,
     pub claude_activity: Option<bool>,
     pub reset_island: bool,
+    pub unhide_apps: bool,
     pub lib: Vec<library::Cmd>,
     pub windows_settings: bool,
 }
@@ -97,6 +98,12 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Smart hides the dock only while a window covers it. Push the pointer to the bottom edge to bring it back.").font(text(12.0)).color(p.on_variant));
+                section(ui, p, "App drawer");
+                ui.label(egui::RichText::new("Right-click an app in the drawer to remove it from the list.").font(text(12.0)).color(p.on_variant));
+                ui.add_space(8.0);
+                if button(ui, p, "Bring back hidden apps", false) {
+                    out.unhide_apps = true;
+                }
             }
             2 => {
                 if toggle(ui, p, "Hide when idle", "The island appears for music, timers and notifications, and when you rest the pointer on the top edge.", v.island_autohide) {

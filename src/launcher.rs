@@ -35,6 +35,38 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<AppItem>) {
     }
 }
 
+fn hidden_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Monet").join("hidden_apps.txt"))
+}
+
+fn hidden() -> Vec<String> {
+    hidden_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Keeps an app out of Monet's app drawer (the app itself stays installed).
+pub fn hide(name: &str) {
+    let mut h = hidden();
+    let n = name.to_lowercase();
+    if !h.contains(&n) {
+        h.push(n);
+    }
+    if let Some(p) = hidden_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, h.join("\n"));
+    }
+}
+
+/// Brings every hidden app back; returns how many there were.
+pub fn unhide_all() -> usize {
+    let n = hidden().len();
+    if let Some(p) = hidden_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    n
+}
+
 pub fn scan() -> Vec<AppItem> {
     let mut out = Vec::new();
     for var in ["ProgramData", "APPDATA"] {
@@ -42,6 +74,8 @@ pub fn scan() -> Vec<AppItem> {
             walk(&Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs"), 0, &mut out);
         }
     }
+    let hidden = hidden();
+    out.retain(|a| !hidden.contains(&a.lower));
     out.sort_by(|a, b| a.lower.cmp(&b.lower));
     out.dedup_by(|a, b| a.lower == b.lower);
     out
