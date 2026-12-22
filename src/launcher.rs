@@ -353,6 +353,10 @@ pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) 
     if let Some(url) = as_address(q) {
         out.push(Extra::Link(format!("Open {q}"), url, '\u{E71B}'));
     }
+    if let Some(v) = convert(q) {
+        out.push(Extra::Calc(q.to_owned(), v));
+        return out;
+    }
     if let Some(v) = calc(q) {
         out.push(Extra::Calc(q.to_owned(), format_number(v)));
         return out;
@@ -456,6 +460,101 @@ fn format_number(v: f64) -> String {
         let s = format!("{v:.10}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// Unit conversions: "10 km to mi", "72f in c", "1.5 gb as mb".
+pub fn convert(src: &str) -> Option<String> {
+    let s = src.trim().to_lowercase();
+    // The last joining word, so "5 in in cm" reads as inches.
+    let (left, to) = [" to ", " in ", " as "].iter().filter_map(|j| s.rsplit_once(j)).max_by_key(|(l, _)| l.len())?;
+    let left = left.trim();
+    let split = left.find(|c: char| !(c.is_ascii_digit() || ".,-".contains(c)))?;
+    let value: f64 = left[..split].replace(',', "").parse().ok()?;
+    let (from_kind, _, from_size) = unit(left[split..].trim())?;
+    let (to_kind, symbol, to_size) = unit(to.trim())?;
+    if from_kind != to_kind {
+        return None;
+    }
+    let result = if from_kind == Kind::Temperature {
+        // `size` marks the scale here: 0 Celsius, 1 Fahrenheit, 2 Kelvin.
+        let celsius = match from_size as u8 {
+            1 => (value - 32.0) / 1.8,
+            2 => value - 273.15,
+            _ => value,
+        };
+        match to_size as u8 {
+            1 => celsius * 1.8 + 32.0,
+            2 => celsius + 273.15,
+            _ => celsius,
+        }
+    } else {
+        value * from_size / to_size
+    };
+    if !result.is_finite() {
+        return None;
+    }
+    // About six significant figures.
+    let places = if result == 0.0 { 0 } else { (5 - result.abs().log10().floor() as i32).clamp(0, 10) as usize };
+    let mut n = format!("{result:.places$}");
+    if n.contains('.') {
+        n = n.trim_end_matches('0').trim_end_matches('.').to_owned();
+    }
+    Some(format!("{n} {symbol}"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Length,
+    Mass,
+    Data,
+    Volume,
+    Speed,
+    Time,
+    Temperature,
+}
+
+/// A unit's kind, short name and size in the kind's base unit.
+fn unit(name: &str) -> Option<(Kind, &'static str, f64)> {
+    use Kind::*;
+    Some(match name {
+        "mm" => (Length, "mm", 0.001),
+        "cm" => (Length, "cm", 0.01),
+        "m" | "meter" | "meters" | "metre" | "metres" => (Length, "m", 1.0),
+        "km" | "kms" => (Length, "km", 1000.0),
+        "in" | "inch" | "inches" => (Length, "in", 0.0254),
+        "ft" | "foot" | "feet" => (Length, "ft", 0.3048),
+        "yd" | "yard" | "yards" => (Length, "yd", 0.9144),
+        "mi" | "mile" | "miles" => (Length, "mi", 1609.344),
+        "mg" => (Mass, "mg", 0.001),
+        "g" | "gram" | "grams" => (Mass, "g", 1.0),
+        "kg" | "kgs" | "kilo" | "kilos" => (Mass, "kg", 1000.0),
+        "lb" | "lbs" | "pound" | "pounds" => (Mass, "lb", 453.59237),
+        "oz" | "ounce" | "ounces" => (Mass, "oz", 28.349523125),
+        "b" | "byte" | "bytes" => (Data, "B", 1.0),
+        "kb" => (Data, "KB", 1024.0),
+        "mb" => (Data, "MB", 1048576.0),
+        "gb" => (Data, "GB", 1073741824.0),
+        "tb" => (Data, "TB", 1099511627776.0),
+        "ml" => (Volume, "ml", 1.0),
+        "l" | "liter" | "liters" | "litre" | "litres" => (Volume, "L", 1000.0),
+        "gal" | "gallon" | "gallons" => (Volume, "gal", 3785.411784),
+        "cup" | "cups" => (Volume, "cups", 236.5882365),
+        "tbsp" => (Volume, "tbsp", 14.78676478125),
+        "tsp" => (Volume, "tsp", 4.92892159375),
+        "m/s" => (Speed, "m/s", 1.0),
+        "km/h" | "kmh" | "kph" => (Speed, "km/h", 1.0 / 3.6),
+        "mph" => (Speed, "mph", 0.44704),
+        "kn" | "knot" | "knots" => (Speed, "kn", 0.514444444),
+        "s" | "sec" | "secs" | "seconds" => (Time, "s", 1.0),
+        "min" | "mins" | "minutes" => (Time, "min", 60.0),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (Time, "h", 3600.0),
+        "d" | "day" | "days" => (Time, "days", 86400.0),
+        "wk" | "week" | "weeks" => (Time, "weeks", 604800.0),
+        "c" | "°c" | "celsius" => (Temperature, "°C", 0.0),
+        "f" | "°f" | "fahrenheit" => (Temperature, "°F", 1.0),
+        "k" | "kelvin" => (Temperature, "K", 2.0),
+        _ => return None,
+    })
 }
 
 /// Evaluates arithmetic: + - * / % ^, parentheses, decimals, unary minus,
@@ -591,6 +690,19 @@ impl Calc {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn converts_units() {
+        let c = super::convert;
+        assert_eq!(c("10 km to mi").as_deref(), Some("6.21371 mi"));
+        assert_eq!(c("72f in c").as_deref(), Some("22.2222 °C"));
+        assert_eq!(c("100 c to f").as_deref(), Some("212 °F"));
+        assert_eq!(c("1.5 gb as mb").as_deref(), Some("1536 MB"));
+        assert_eq!(c("5 in in cm").as_deref(), Some("12.7 cm"));
+        assert_eq!(c("90 min to hours").as_deref(), Some("1.5 h"));
+        assert_eq!(c("10 km to kg"), None);
+        assert_eq!(c("sign in to chrome"), None);
+    }
+
     use super::*;
 
     #[test]

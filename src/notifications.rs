@@ -96,14 +96,23 @@ impl Notifications {
     }
 
     pub fn dismiss(&self, id: u32) {
-        if let Ok(l) = UserNotificationListener::Current() {
-            let _ = l.RemoveNotification(id);
-        }
+        let done = UserNotificationListener::Current().and_then(|l| l.RemoveNotification(id));
+        crate::ui::debug_log(&format!("dismiss {id}: {done:?}"));
     }
 
-    pub fn clear(&self) {
-        if let Ok(l) = UserNotificationListener::Current() {
-            let _ = l.ClearNotifications();
+    /// Clears every notification: the bulk call, then each id on its own in
+    /// case the bulk call fails. A dry run only logs, so tests can press the
+    /// button without losing anything.
+    pub fn clear(&self, ids: &[u32]) {
+        if std::env::var_os("MONET_DRYRUN").is_some() {
+            crate::ui::debug_log(&format!("clear all (dry run): {} notifications", ids.len()));
+            return;
+        }
+        let Ok(listener) = UserNotificationListener::Current() else { return };
+        let done = listener.ClearNotifications();
+        crate::ui::debug_log(&format!("clear all: {done:?}"));
+        for id in ids {
+            let _ = listener.RemoveNotification(*id);
         }
     }
 }

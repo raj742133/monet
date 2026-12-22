@@ -50,32 +50,37 @@ pub fn icon_button(ui: &mut egui::Ui, center: Pos2, size: f32, glyph: &str, fill
     resp
 }
 
-/// Clock, date, battery chip, settings and power buttons. Returns (settings, power) clicks.
+/// One compact row: clock and date, battery chip, settings and power.
+/// Returns (settings, power) clicks.
 pub fn header(ui: &mut egui::Ui, p: &Palette, st: &State, clock: &str, date: &str) -> (bool, bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADER_H), Sense::hover());
     let painter = ui.painter().clone();
-    painter.text(rect.left_top() + Vec2::new(2.0, -8.0), Align2::LEFT_TOP, clock, bold(58.0), p.on_surface);
-    painter.text(rect.left_top() + Vec2::new(4.0, 60.0), Align2::LEFT_TOP, date, medium(14.0), p.on_variant);
-    let settings = icon_button(ui, Pos2::new(rect.right() - 74.0, rect.top() + 26.0), 48.0, "\u{E713}", p.container_highest, p.on_surface, Id::new("hdr-settings")).clicked();
-    let power = icon_button(ui, Pos2::new(rect.right() - 24.0, rect.top() + 26.0), 48.0, "\u{E7E8}", p.primary_container, p.on_primary_container, Id::new("hdr-power")).clicked();
+    let cy = rect.center().y;
+    painter.text(Pos2::new(rect.left() + 2.0, cy - 8.0), Align2::LEFT_CENTER, clock, bold(30.0), p.on_surface);
+    painter.text(Pos2::new(rect.left() + 3.0, cy + 17.0), Align2::LEFT_CENTER, date, medium(12.0), p.on_variant);
+    let settings = icon_button(ui, Pos2::new(rect.right() - 64.0, cy), 40.0, "\u{E713}", p.container_highest, p.on_surface, Id::new("hdr-settings")).clicked();
+    let power = icon_button(ui, Pos2::new(rect.right() - 20.0, cy), 40.0, "\u{E7E8}", p.primary_container, p.on_primary_container, Id::new("hdr-power")).clicked();
     if let Some(b) = st.battery {
         let label = format!("{b}%");
-        let w = 74.0;
-        let chip = Rect::from_min_size(Pos2::new(rect.right() - w, rect.top() + 58.0), Vec2::new(w, 26.0));
+        let w = 70.0;
+        let chip = Rect::from_min_size(Pos2::new(rect.right() - 94.0 - w, cy - 13.0), Vec2::new(w, 26.0));
         let low = b <= 20 && !st.charging;
         painter.rect_filled(chip, radius(13.0), if low { p.error_container } else { p.container_high });
         let ink = if low { p.on_error_container } else { p.on_surface };
         let glyph = if st.charging { "\u{EBB5}" } else { "\u{EBAA}" };
-        painter.text(chip.left_center() + Vec2::new(18.0, 0.0), Align2::CENTER_CENTER, glyph, icon(14.0), ink);
-        painter.text(chip.left_center() + Vec2::new(32.0, 0.0), Align2::LEFT_CENTER, label, medium(12.5), ink);
+        painter.text(chip.left_center() + Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, glyph, icon(14.0), ink);
+        painter.text(chip.left_center() + Vec2::new(31.0, 0.0), Align2::LEFT_CENTER, label, medium(12.5), ink);
     }
     (settings, power)
 }
 
+pub const HEADER_H: f32 = 48.0;
+const SLIDER_H: f32 = 44.0;
+
 /// The M3 Expressive slider: a tall track split by a thin handle, the icon
 /// inside the filled part. Returns the new value while dragged or clicked.
 pub fn slider(ui: &mut egui::Ui, p: &Palette, id: Id, value: f32, glyph: &str, label: &str) -> (Option<f32>, bool) {
-    let h = 56.0;
+    let h = SLIDER_H;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let shown = spring(&ctx, id.with("v"), value, motion::DEFAULT).clamp(0.0, 1.0);
@@ -83,7 +88,7 @@ pub fn slider(ui: &mut egui::Ui, p: &Palette, id: Id, value: f32, glyph: &str, l
     let handle_w = 4.0;
     let min_fill = 48.0;
     let x = rect.left() + min_fill + (rect.width() - min_fill - gap - handle_w / 2.0) * shown;
-    let big = 20.0;
+    let big = 16.0;
     let small = 4.0;
     // At the top end the active part fills the track.
     let full = ((shown - 0.96) / 0.04).clamp(0.0, 1.0);
@@ -104,7 +109,7 @@ pub fn slider(ui: &mut egui::Ui, p: &Palette, id: Id, value: f32, glyph: &str, l
     if handle > 0.02 {
         painter.rect_filled(Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(hw, (h + 4.0) * handle)), radius(2.0), p.primary.gamma_multiply(handle));
     }
-    painter.text(rect.left_center() + Vec2::new(24.0, 0.0), Align2::CENTER_CENTER, glyph, icon(20.0), p.on_primary);
+    painter.text(rect.left_center() + Vec2::new(24.0, 0.0), Align2::CENTER_CENTER, glyph, icon(18.0), p.on_primary);
     // While dragging, the label shows where the handle is, not the old value.
     let live = format!("{}%", (shown * 100.0).round() as i32);
     let label = if grab { live.as_str() } else { label };
@@ -147,7 +152,7 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
     let shape = spring(&ctx, id.with("shape"), if on { 1.0 } else { 0.0 }, motion::FAST);
     let hover = spring(&ctx, id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
     let full = rect.height() / 2.0;
-    let r = full + (22.0 - full) * shape - press * 10.0;
+    let r = full + (18.0 - full) * shape - press * 9.0;
     let shown = rect.shrink(press * 2.5);
     let fill = mix(p.container_highest, p.primary, onf);
     let ink = mix(p.on_surface, p.on_primary, onf);
@@ -155,10 +160,10 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
     let fill = if t.on.is_none() { fill.gamma_multiply(0.55) } else { fill };
     ui.painter().rect_filled(shown, radius(r), fill);
     if t.wide {
-        let c = Pos2::new(shown.left() + 32.0, shown.center().y);
-        ui.painter().circle_filled(c, 20.0, mix(p.container_high, mix(p.on_primary, p.primary, 0.75), onf));
-        ui.painter().text(c, Align2::CENTER_CENTER, t.glyph, icon(18.0), mix(p.on_surface, p.on_primary, onf));
-        let x = shown.left() + 62.0;
+        let c = Pos2::new(shown.left() + 28.0, shown.center().y);
+        ui.painter().circle_filled(c, 18.0, mix(p.container_high, mix(p.on_primary, p.primary, 0.75), onf));
+        ui.painter().text(c, Align2::CENTER_CENTER, t.glyph, icon(16.0), mix(p.on_surface, p.on_primary, onf));
+        let x = shown.left() + 54.0;
         if let Some(sub) = &t.sub {
             let w = shown.right() - x - 30.0;
             crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y - 9.0), t.label, medium(14.0), ink, w);
@@ -188,7 +193,7 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
             "snip" => "Clipboard",
             _ => t.label,
         };
-        ui.painter().text(shown.center() - Vec2::new(0.0, 9.0), Align2::CENTER_CENTER, t.glyph, icon(18.0), ink);
+        ui.painter().text(shown.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, t.glyph, icon(16.0), ink);
         let g = ui.painter().layout_no_wrap(short.to_owned(), medium(10.5), ink);
         if g.size().x <= shown.width() - 12.0 {
             ui.painter().galley(shown.center() + Vec2::new(-g.size().x / 2.0, 8.0), g, ink);
@@ -213,8 +218,8 @@ pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bo
     let mut open = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let w = ui.available_width() - if more { 66.0 } else { 0.0 };
-        let (v, mute) = ui.allocate_ui(Vec2::new(w, 56.0), |ui| slider(ui, p, Id::new(("sl-vol", more)), level, glyph, &label)).inner;
+        let w = ui.available_width() - if more { 54.0 } else { 0.0 };
+        let (v, mute) = ui.allocate_ui(Vec2::new(w, SLIDER_H), |ui| slider(ui, p, Id::new(("sl-vol", more)), level, glyph, &label)).inner;
         if let Some(v) = v {
             sys.send(S::Volume(v));
         }
@@ -222,18 +227,19 @@ pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bo
             sys.send(S::ToggleMute);
         }
         if more {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(66.0, 56.0), Sense::hover());
-            open = icon_button(ui, Pos2::new(r.right() - 28.0, r.center().y), 56.0, "\u{E9E9}", p.container_highest, p.on_surface, Id::new("sound-open")).clicked();
+            let (r, _) = ui.allocate_exact_size(Vec2::new(54.0, SLIDER_H), Sense::hover());
+            open = icon_button(ui, Pos2::new(r.right() - 22.0, r.center().y), SLIDER_H, "\u{E9E9}", p.container_highest, p.on_surface, Id::new("sound-open")).clicked();
         }
     });
     open
 }
 
 /// Brightness and volume sliders, then the tile grid (Android 16 layout:
-/// two wide tiles, then icon-only tiles four to a row).
+/// two wide tiles, then small tiles four to a row). Collapsed, only the first
+/// row of small tiles shows; the handle under them opens the rest.
 /// Returns a Monet action ("monet:awake", "monet:pick", "monet:text",
 /// "monet:mixer") when one of those tiles is clicked.
-pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate::net::Net, awake: bool) -> Option<&'static str> {
+pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate::net::Net, awake: bool, expanded: &mut bool) -> Option<&'static str> {
     let mut action = None;
     let st = sys.state.lock().map(|s| *s).unwrap_or_default();
     let gap = 10.0;
@@ -242,12 +248,12 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
         if let Some(v) = v {
             sys.send(S::Brightness(v));
         }
-        ui.add_space(gap);
+        ui.add_space(8.0);
     }
     if volume(ui, p, sys, &st, true) {
         action = Some("monet:sound");
     }
-    ui.add_space(gap + 4.0);
+    ui.add_space(gap);
 
     let on_off = |b: Option<bool>| match b {
         Some(true) => Some("On".to_owned()),
@@ -300,10 +306,18 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
     let width = ui.available_width();
     let cols = 4.0;
     let cell = (width - gap * (cols - 1.0)) / cols;
-    let h = 64.0;
+    let h = 54.0;
     let origin = ui.cursor().min;
+    // Two rows collapsed (wide tiles and four small ones), all of them open.
+    let total_rows = (tiles.iter().map(|t| if t.0.wide { 2 } else { 1 }).sum::<usize>() as f32 / cols).ceil();
+    let t_open = spring(ui.ctx(), Id::new("qs-open"), if *expanded { 1.0 } else { 0.0 }, motion::DEFAULT).clamp(0.0, 1.0);
+    let rows_shown = 2.0 + (total_rows - 2.0) * t_open;
+    let shown_h = rows_shown * (h + gap) - gap;
+    let area = Rect::from_min_size(origin, Vec2::new(width, shown_h));
+    // Tiles rising into view are cut off at the grid's edge, not drawn over the card.
+    let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    grid.shrink_clip_rect(area.expand(1.0));
     let (mut col, mut row) = (0.0f32, 0.0f32);
-    let mut rows = 0.0;
     for (t, cmd, open) in &tiles {
         let span = if t.wide { 2.0 } else { 1.0 };
         if col + span > cols {
@@ -311,11 +325,15 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
             row += 1.0;
         }
         let rect = Rect::from_min_size(origin + Vec2::new(col * (cell + gap), row * (h + gap)), Vec2::new(cell * span + gap * (span - 1.0), h));
-        let resp = tile(ui, p, rect, t);
+        if rect.top() >= area.bottom() {
+            col += span;
+            continue;
+        }
+        let resp = tile(&mut grid, p, rect, t);
         if t.wide {
             // The round icon switches it on and off; the rest opens the list.
             let (sheet, action_id) = if t.id == "wifi" { (crate::sheets::Sheet::Wifi, "monet:wifi") } else { (crate::sheets::Sheet::Bluetooth, "monet:bluetooth") };
-            let on_icon = resp.interact_pointer_pos().or(resp.hover_pos()).is_some_and(|pos| pos.x < rect.left() + 56.0);
+            let on_icon = resp.interact_pointer_pos().or(resp.hover_pos()).is_some_and(|pos| pos.x < rect.left() + 50.0);
             if resp.clicked() {
                 if on_icon && t.on.is_some() {
                     if let Some(cmd) = cmd {
@@ -342,9 +360,20 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
             }
         }
         col += span;
-        rows = row + 1.0;
     }
-    ui.allocate_exact_size(Vec2::new(width, rows * (h + gap) - gap), Sense::hover());
+    ui.allocate_exact_size(Vec2::new(width, shown_h), Sense::hover());
+    // The handle: a small pill that opens or folds the rest of the tiles.
+    let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    let pill = Rect::from_center_size(Pos2::new(strip.center().x, strip.center().y + 2.0), Vec2::new(96.0, 22.0));
+    let resp = ui.interact(pill, Id::new("qs-handle"), Sense::click());
+    let hover = spring(ui.ctx(), Id::new("qs-handle-hover"), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
+    ui.painter().rect_filled(pill, radius(11.0), mix(p.container_high, p.on_surface, 0.08 * hover));
+    let (word, glyph) = if *expanded { ("Less", "\u{E70E}") } else { ("More", "\u{E70D}") };
+    ui.painter().text(pill.center() - Vec2::new(9.0, 0.0), Align2::CENTER_CENTER, word, medium(11.5), p.on_variant);
+    ui.painter().text(pill.center() + Vec2::new(19.0, 1.0), Align2::CENTER_CENTER, glyph, icon(9.0), p.on_variant);
+    if resp.clicked() {
+        *expanded = !*expanded;
+    }
     action
 }
 
@@ -391,47 +420,56 @@ fn time(s: f32) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Android 16's media player: art, titles, a wavy progress line while
-/// playing (flat when paused), times, and a morphing play button. The card
-/// takes its colours from the album art (`tint`).
+/// Android 16's media player, compact: art, titles and transport on one row,
+/// a wavy progress line under it (flat when paused). The card takes its
+/// colours from the album art (`tint`).
 pub fn media_player(ui: &mut egui::Ui, tint: &Palette, now: &NowPlaying, cover: Option<&TextureHandle>, send: &mut Vec<Cmd>) {
     let ctx = ui.ctx().clone();
     let p = tint;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 156.0), Sense::hover());
-    ui.painter().rect_filled(rect, radius(28.0), p.primary_container);
-    let art = Rect::from_min_size(rect.min + Vec2::new(16.0, 16.0), Vec2::splat(64.0));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 104.0), Sense::hover());
+    ui.painter().rect_filled(rect, radius(24.0), p.primary_container);
+    let art = Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::splat(56.0));
     match cover {
         Some(t) => {
-            egui::Image::new(t).corner_radius(16).paint_at(ui, art);
+            egui::Image::new(t).corner_radius(14).paint_at(ui, art);
         }
         None => {
-            ui.painter().rect_filled(art, radius(16.0), p.primary);
-            ui.painter().text(art.center(), Align2::CENTER_CENTER, "\u{E8D6}", icon(26.0), p.on_primary);
+            ui.painter().rect_filled(art, radius(14.0), p.primary);
+            ui.painter().text(art.center(), Align2::CENTER_CENTER, "\u{E8D6}", icon(22.0), p.on_primary);
         }
     }
-    let tx = art.right() + 14.0;
-    let clip = |s: &str, n: usize| if s.chars().count() <= n { s.to_owned() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) };
-    ui.painter().text(Pos2::new(tx, art.top() + 8.0), Align2::LEFT_TOP, clip(&now.title, 26), medium(16.0), p.on_primary_container);
-    ui.painter().text(Pos2::new(tx, art.top() + 32.0), Align2::LEFT_TOP, clip(&now.artist, 32), text(13.0), p.on_primary_container.gamma_multiply(0.75));
 
-    // Play button: a circle while paused, a rounded square while playing.
-    let pc = Pos2::new(rect.right() - 44.0, art.center().y);
+    // Transport, right to left: next, play, previous.
+    let cy = art.center().y;
+    let pc = Pos2::new(rect.right() - 68.0, cy);
     let pid = Id::new("mp-play");
-    let pr = Rect::from_center_size(pc, Vec2::splat(56.0));
+    let pr = Rect::from_center_size(pc, Vec2::splat(44.0));
     let presp = ui.interact(pr, pid, Sense::click());
+    // A circle while paused, a rounded square while playing.
     let morph = spring(&ctx, pid.with("m"), if now.playing { 1.0 } else { 0.0 }, motion::FAST);
     let press = spring(&ctx, pid.with("p"), if presp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, motion::FAST);
-    ui.painter().rect_filled(pr.shrink(press * 3.0), radius(28.0 - morph * 12.0 - press * 4.0), p.primary);
-    ui.painter().text(pc, Align2::CENTER_CENTER, if now.playing { "\u{E769}" } else { "\u{E768}" }, icon(20.0), p.on_primary);
+    ui.painter().rect_filled(pr.shrink(press * 2.5), radius(22.0 - morph * 9.0 - press * 3.0), p.primary);
+    ui.painter().text(pc, Align2::CENTER_CENTER, if now.playing { "\u{E769}" } else { "\u{E768}" }, icon(16.0), p.on_primary);
     if presp.clicked() {
         send.push(Cmd::PlayPause);
     }
+    for (k, (glyph, cmd)) in [("\u{E892}", Cmd::Prev), ("\u{E893}", Cmd::Next)].into_iter().enumerate() {
+        let c = Pos2::new(pc.x + if k == 0 { -40.0 } else { 40.0 }, cy);
+        if icon_button(ui, c, 32.0, glyph, p.primary_container, p.on_primary_container, Id::new(("mp-skip", k))).clicked() {
+            send.push(cmd);
+        }
+    }
 
-    // Progress: a squiggle that flattens when paused.
-    let y = rect.bottom() - 50.0;
-    let line = Rect::from_min_max(Pos2::new(rect.left() + 64.0, y - 10.0), Pos2::new(rect.right() - 64.0, y + 10.0));
+    let tx = art.right() + 12.0;
+    let room = pc.x - 62.0 - tx;
+    crate::sheets::line(ui.painter(), Pos2::new(tx, cy - 10.0), &now.title, medium(14.5), p.on_primary_container, room);
+    crate::sheets::line(ui.painter(), Pos2::new(tx, cy + 11.0), &now.artist, text(12.0), p.on_primary_container.gamma_multiply(0.75), room);
+
+    // Progress: a squiggle that flattens when paused, a time at each end.
+    let y = rect.bottom() - 18.0;
+    let line = Rect::from_min_max(Pos2::new(rect.left() + 52.0, y - 10.0), Pos2::new(rect.right() - 52.0, y + 10.0));
     let frac = if now.duration > 0.0 { now.position_now() / now.duration } else { 0.0 };
-    let amp = spring(&ctx, Id::new("mp-amp"), if now.playing { 3.5 } else { 0.0 }, motion::DEFAULT);
+    let amp = spring(&ctx, Id::new("mp-amp"), if now.playing { 3.0 } else { 0.0 }, motion::DEFAULT);
     let phase = ctx.input(|i| i.time) as f32 * 6.0;
     let split = line.left() + line.width() * frac.clamp(0.0, 1.0);
     let mut pts = Vec::new();
@@ -441,14 +479,14 @@ pub fn media_player(ui: &mut egui::Ui, tint: &Palette, now: &NowPlaying, cover: 
         x += 2.0;
     }
     if pts.len() > 1 {
-        ui.painter().add(Shape::line(pts, Stroke::new(4.0, p.primary)));
+        ui.painter().add(Shape::line(pts, Stroke::new(3.5, p.primary)));
     }
     if split + 6.0 < line.right() {
-        ui.painter().line_segment([Pos2::new(split + 6.0, y), Pos2::new(line.right(), y)], Stroke::new(4.0, p.on_primary_container.gamma_multiply(0.25)));
+        ui.painter().line_segment([Pos2::new(split + 6.0, y), Pos2::new(line.right(), y)], Stroke::new(3.5, p.on_primary_container.gamma_multiply(0.25)));
     }
-    ui.painter().rect_filled(Rect::from_center_size(Pos2::new(split, y), Vec2::new(4.0, 18.0)), radius(2.0), p.primary);
-    ui.painter().text(Pos2::new(rect.left() + 20.0, y), Align2::LEFT_CENTER, time(now.position_now()), text(11.5), p.on_primary_container);
-    ui.painter().text(Pos2::new(rect.right() - 20.0, y), Align2::RIGHT_CENTER, time(now.duration), text(11.5), p.on_primary_container);
+    ui.painter().rect_filled(Rect::from_center_size(Pos2::new(split, y), Vec2::new(4.0, 14.0)), radius(2.0), p.primary);
+    ui.painter().text(Pos2::new(rect.left() + 14.0, y), Align2::LEFT_CENTER, time(now.position_now()), text(11.0), p.on_primary_container);
+    ui.painter().text(Pos2::new(rect.right() - 14.0, y), Align2::RIGHT_CENTER, time(now.duration), text(11.0), p.on_primary_container);
     let seek = ui.interact(line, Id::new("mp-seek"), Sense::click());
     if seek.clicked()
         && let Some(pos) = seek.interact_pointer_pos()
@@ -458,16 +496,6 @@ pub fn media_player(ui: &mut egui::Ui, tint: &Palette, now: &NowPlaying, cover: 
     }
     if now.playing {
         ctx.request_repaint();
-    }
-
-    // Previous / next under the line.
-    let by = rect.bottom() - 20.0;
-    for (k, (glyph, cmd)) in [("\u{E892}", Cmd::Prev), ("\u{E893}", Cmd::Next)].into_iter().enumerate() {
-        let c = Pos2::new(rect.center().x + if k == 0 { -40.0 } else { 40.0 }, by);
-        let r = icon_button(ui, c, 34.0, glyph, p.primary_container, p.on_primary_container, Id::new(("mp-skip", k)));
-        if r.clicked() {
-            send.push(cmd);
-        }
     }
 }
 

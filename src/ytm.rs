@@ -192,6 +192,22 @@ pub fn radio(id: &str) -> Vec<Track> {
     }
 }
 
+/// The lyrics YouTube Music shows for a track, and their credit line.
+pub fn lyrics(id: &str) -> Option<(String, String)> {
+    let query = client().query();
+    runtime()?
+        .block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                let lyrics_id = query.music_details(id).await.ok()?.lyrics_id?;
+                let lyrics = query.music_lyrics(lyrics_id).await.ok()?;
+                Some((lyrics.body, lyrics.footer))
+            })
+            .await
+        })
+        .ok()
+        .flatten()
+}
+
 /// The audio stream's URL and the user agent of the client that obtained it
 /// (googlevideo answers 403 to any other).
 pub fn stream(id: &str) -> Option<(String, String)> {
@@ -390,5 +406,15 @@ mod radio_tests {
         let r = super::radio("4D7u5KF7SP8");
         println!("{} tracks: {:?}", r.len(), r.iter().take(3).map(|t| &t.title).collect::<Vec<_>>());
         assert!(r.len() > 5);
+    }
+
+    #[test]
+    #[ignore = "network: asks YouTube Music for lyrics"]
+    fn probe_lyrics() {
+        let songs = super::search("Imagine John Lennon");
+        let found = songs.iter().take(3).find_map(|t| super::lyrics(&t.id));
+        let (text, source) = found.expect("no lyrics for any of the first three hits");
+        println!("{} lines, {source}", text.lines().count());
+        assert!(text.lines().count() > 5);
     }
 }

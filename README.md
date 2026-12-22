@@ -31,10 +31,10 @@ It is made of a few pieces that share one theme:
 <table>
 <tr>
 <td width="50%" valign="top"><b>Dock</b><br>A floating, macOS-style dock for pinned and running apps, with unread badges, a system cluster (Wi-Fi, volume, battery, clock) and three hiding modes. It hides only while a window covers it, so it is there when you need it.<br><br><img src="docs/img/dock.png" alt="The dock"></td>
-<td width="50%" valign="top"><b>Dynamic island</b><br>A pill at the top of the screen for what is live: music, timers, downloads, notifications and what Claude Code is working on. It rests half transparent, turns solid when you point at it, and you can slide it sideways off your browser tabs.<br><br><img src="docs/img/island-music.png" alt="The island, playing music" width="420"></td>
+<td width="50%" valign="top"><b>Dynamic island</b><br>A pill at the top of the screen for what is live: music, timers, downloads, notifications and what Claude Code is working on. It rests half transparent, turns solid when you point at it, and you can slide it anywhere along the top edge, corners included.<br><br><img src="docs/img/island-music.png" alt="The island, playing music" width="420"></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Notification shade</b><br>Press <kbd>Win</kbd>+<kbd>N</kbd> for an Android-style shade: quick tiles, sliders and your notifications, grouped by app, with a power sheet. Open the Wi-Fi tile to see nearby networks and switch between them, the Bluetooth tile for your devices, and the sound button to pick a speaker.</td>
+<td width="50%" valign="top"><b>Notification shade</b><br>Press <kbd>Win</kbd>+<kbd>N</kbd> for a compact Android-style shade: quick tiles, sliders and your notifications, grouped by app and scrollable, plus a power sheet. Open the Wi-Fi tile to see nearby networks and switch between them, the Bluetooth tile for your devices, and the sound button to pick a speaker.</td>
 <td width="50%" valign="top"><b>Launcher</b><br>Press <kbd>Win</kbd> to search apps, files, settings, sums, emoji and your clipboard history. Store apps are included, and it speaks commands such as <code>snap left</code>.</td>
 </tr>
 </table>
@@ -55,10 +55,10 @@ A clock, weather, calendar, system and music widget sit on the wallpaper, above 
 
 | | |
 |---|---|
-| **Music** | A native YouTube Music player: search, autoplay radio, an Up next list, shuffle and repeat, and your library (liked songs, playlists, recent) after a Google sign-in. |
-| **Claude Code** | Shows which project Claude is working on, how long it has run and roughly how long is left (from your past runs in that project), and gives a notice and a chime when it finishes. Usage for the current 5-hour block sits on the System tab. Read from your local `~/.claude` logs; nothing is sent anywhere. |
+| **Music** | A native YouTube Music player: search, autoplay radio, an Up next list, shuffle and repeat, lyrics, a sleep timer (15, 30, 60 minutes or end of song), and your library (liked songs, playlists, recent) after a Google sign-in. |
+| **Claude Code** | Follows every session that is working, by its name: the pill shows how long the longest has run and how many there are, and the System tab lists them. Each gets a notice and a chime when it finishes, and an estimate of the time left from your past runs in that project. Usage for the current 5-hour block sits on the System tab. Read from your local `~/.claude` logs; nothing is sent anywhere. |
 | **One logo per activity** | A Chrome download wears the Chrome logo, Claude wears the Claude mark, music shows its cover. When several things happen at once the main one takes the pill and the others ride beside it as round bubbles with progress rings, like Apple's and OnePlus' islands. Tap a bubble to open that tab. |
-| **Out of the way** | Hidden until something is live or you rest the pointer on the top edge. Live, it sits half transparent and turns solid under the pointer. Drag it left or right to clear browser tab buttons; it remembers the spot. |
+| **Out of the way** | Hidden until something is live or you rest the pointer on the top edge. Live, it is a small pill that sits half transparent; point at it and it opens up and turns solid. Drag it anywhere along the top, right into either corner; it remembers the spot. |
 | **Tabs** | Music, calendar, weather, a focus timer, CPU / memory / disk / battery rings, and a tray you can drop files onto. |
 
 <div align="center">
@@ -82,7 +82,7 @@ A clock, weather, calendar, system and music widget sit on the wallpaper, above 
 </div>
 
 - Apps from the Start menu **and Store apps**, rescanned every time it opens. Right-click an app to pin it, **remove it from the drawer**, or open Windows' uninstall list.
-- Type a sum for an answer, `:` for emoji, `;` plus a word for a text snippet, `snap left third` to arrange the last window, or switch to Windows, Clipboard and Emoji with <kbd>Tab</kbd>.
+- Type a sum or a conversion (`10 km to mi`, `72 f in c`, `1.5 gb as mb`) for an answer, `:` for emoji, `;` plus a word for a text snippet, `snap left third` to arrange the last window, or switch to Windows, Clipboard and Emoji with <kbd>Tab</kbd>.
 - Settings, dark mode, do not disturb, eye comfort, screenshot, lock and power are commands too.
 
 ## Themes and icons

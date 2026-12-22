@@ -39,6 +39,42 @@ pub struct NowPlaying {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub up_next: Vec<Track>,
+    /// Our own player only: the track's id and the sleep timer.
+    pub id: String,
+    pub sleep: Sleep,
+}
+
+/// When our player should stop by itself.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Sleep {
+    #[default]
+    Off,
+    /// The chosen number of minutes, and when they run out.
+    In(u16, std::time::Instant),
+    AfterSong,
+}
+
+impl Sleep {
+    /// The next choice: 15, 30, 60 minutes, end of the song, off.
+    pub fn next(self, now: std::time::Instant) -> Self {
+        let minutes = |m: u16| Sleep::In(m, now + Duration::from_secs(m as u64 * 60));
+        match self {
+            Sleep::Off => minutes(15),
+            Sleep::In(15, _) => minutes(30),
+            Sleep::In(30, _) => minutes(60),
+            Sleep::In(..) => Sleep::AfterSong,
+            Sleep::AfterSong => Sleep::Off,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Lyrics {
+    /// The track these belong to.
+    pub id: String,
+    pub busy: bool,
+    pub text: String,
+    pub source: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -74,6 +110,9 @@ pub enum Cmd {
     Play(Vec<Track>, usize),
     ToggleShuffle,
     CycleRepeat,
+    CycleSleep,
+    /// Fetch the lyrics of a track.
+    Lyrics(String),
     /// Jump to the n-th track of "up next".
     PlayNext(usize),
 }
@@ -81,6 +120,7 @@ pub enum Cmd {
 pub struct Media {
     pub now: Arc<Mutex<NowPlaying>>,
     pub search: Arc<Mutex<Search>>,
+    pub lyrics: Arc<Mutex<Lyrics>>,
     tx: mpsc::Sender<Cmd>,
 }
 
@@ -88,10 +128,11 @@ impl Media {
     pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let now = Arc::new(Mutex::new(NowPlaying::default()));
         let search = Arc::new(Mutex::new(Search::default()));
+        let lyrics = Arc::new(Mutex::new(Lyrics::default()));
         let (tx, rx) = mpsc::channel();
-        let (n, s) = (now.clone(), search.clone());
-        let _ = thread::Builder::new().name("monet-media".into()).spawn(move || worker(rx, n, s, wake));
-        Self { now, search, tx }
+        let (n, s, l) = (now.clone(), search.clone(), lyrics.clone());
+        let _ = thread::Builder::new().name("monet-media".into()).spawn(move || worker(rx, n, s, l, wake));
+        Self { now, search, lyrics, tx }
     }
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
@@ -204,7 +245,7 @@ fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
     true
 }
 
-fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mutex<Search>>, wake: impl Fn() + Send + Sync + 'static) {
+fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mutex<Search>>, lyrics: Arc<Mutex<Lyrics>>, wake: impl Fn() + Send + Sync + 'static) {
     // Radio fetches run on their own thread and report back here.
     let (radio_tx, radio_rx) = mpsc::channel::<(String, Vec<Track>)>();
     // SAFETY: first COM initialisation on this thread.
@@ -218,6 +259,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A command read ahead while collapsing a burst of "next" presses.
     let mut stash: Option<Cmd> = None;
+    let mut sleep = Sleep::Off;
     loop {
         let msg = match stash.take() {
             Some(c) => Ok(c),
@@ -289,6 +331,29 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 if let Some(o) = &mut own {
                     o.shuffle = !o.shuffle;
                     if o.shuffle { o.shuffle_rest() } else { o.unshuffle_rest() }
+                }
+            }
+            Ok(Cmd::CycleSleep) => sleep = sleep.next(std::time::Instant::now()),
+            Ok(Cmd::Lyrics(id)) => {
+                let asked = lyrics.lock().is_ok_and(|mut l| {
+                    let new = l.id != id;
+                    if new {
+                        *l = Lyrics { id: id.clone(), busy: true, ..Default::default() };
+                    }
+                    new
+                });
+                if asked {
+                    let (lyrics, wake) = (lyrics.clone(), wake.clone());
+                    let _ = thread::Builder::new().name("monet-lyrics".into()).spawn(move || {
+                        let found = ytm::lyrics(&id);
+                        if let Ok(mut l) = lyrics.lock()
+                            && l.id == id
+                        {
+                            l.busy = false;
+                            (l.text, l.source) = found.unwrap_or_default();
+                        }
+                        wake();
+                    });
                 }
             }
             Ok(Cmd::CycleRepeat) => {
@@ -372,7 +437,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
         if ended.swap(false, std::sync::atomic::Ordering::AcqRel)
             && let Some(o) = &mut own
         {
-            if o.repeat == Repeat::One {
+            if sleep == Sleep::AfterSong {
+                sleep = Sleep::Off;
+            } else if o.repeat == Repeat::One {
                 open(o, &now);
             } else if let Some(i) = o.next_index() {
                 o.index = i;
@@ -405,6 +472,14 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 }
             }
         }
+        if let Sleep::In(_, until) = sleep
+            && std::time::Instant::now() >= until
+        {
+            sleep = Sleep::Off;
+            if let Some(o) = &own {
+                let _ = o.player.Pause();
+            }
+        }
         // Publish state.
         if let Some(o) = &own {
             let playing = o.player.PlaybackSession().and_then(|s| s.PlaybackState()).map(|s| s.0 == 3).unwrap_or(false);
@@ -427,6 +502,8 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 n.duration = dur;
                 n.read_at = Some(std::time::Instant::now());
                 n.own = true;
+                n.id = o.queue.get(o.index).map(|t| t.id.clone()).unwrap_or_default();
+                n.sleep = sleep;
                 n.shuffle = o.shuffle;
                 n.repeat = o.repeat;
                 n.up_next = o.queue.iter().skip(o.index + 1).take(5).cloned().collect();
@@ -452,6 +529,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
                 n.playing = playing;
                 n.active = !n.title.is_empty();
                 n.own = false;
+                n.id.clear();
                 n.up_next.clear();
                 n.position = pos;
                 n.duration = dur;
@@ -463,7 +541,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
         }
         // The interface moves a playing song along by itself; wake it only
         // for something new.
-        let key = now.lock().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.active, n.cover_id, n.shuffle, n.repeat, n.up_next.len(), n.duration as i32, if n.playing { 0 } else { n.position as i32 })).ok();
+        let key = now.lock().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.active, n.cover_id, n.shuffle, n.repeat, n.up_next.len(), n.duration as i32, if n.playing { 0 } else { n.position as i32 }, matches!(n.sleep, Sleep::AfterSong), matches!(n.sleep, Sleep::In(..)))).ok();
         if key != last_key {
             last_key = key;
             wake();
@@ -485,4 +563,26 @@ fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportCon
     let mut buf = vec![0u8; size as usize];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sleep;
+
+    #[test]
+    fn sleep_timer_cycles_back_to_off() {
+        let now = std::time::Instant::now();
+        let mut s = Sleep::Off;
+        let mut minutes = Vec::new();
+        for _ in 0..3 {
+            s = s.next(now);
+            if let Sleep::In(m, until) = s {
+                assert_eq!((until - now).as_secs(), m as u64 * 60);
+                minutes.push(m);
+            }
+        }
+        assert_eq!(minutes, [15, 30, 60]);
+        assert_eq!(s.next(now), Sleep::AfterSong);
+        assert_eq!(s.next(now).next(now), Sleep::Off);
+    }
 }

@@ -22,6 +22,8 @@ pub struct Values<'a> {
     pub autohide: &'a str,
     pub island_autohide: bool,
     pub claude_activity: bool,
+    /// Where the island sits: "left", "centre" or "right".
+    pub island_place: &'a str,
     pub library: &'a library::State,
     pub widgets: &'a [String],
 }
@@ -32,7 +34,7 @@ pub struct Out {
     pub autohide: Option<String>,
     pub island_autohide: Option<bool>,
     pub claude_activity: Option<bool>,
-    pub reset_island: bool,
+    pub island_place: Option<String>,
     pub unhide_apps: bool,
     pub lib: Vec<library::Cmd>,
     pub windows_settings: bool,
@@ -144,11 +146,12 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                     out.claude_activity = Some(!v.claude_activity);
                 }
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new("Drag the island sideways to move it out of the way of browser tabs. It remembers the spot.").font(text(12.0)).color(p.on_variant));
-                ui.add_space(10.0);
-                if button(ui, p, "Centre the island", false) {
-                    out.reset_island = true;
+                section(ui, p, "Position");
+                if let Some(place) = chips(ui, p, &[("left", "Left corner"), ("centre", "Centre"), ("right", "Right corner")], v.island_place, "set-island") {
+                    out.island_place = Some(place);
                 }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Or drag the island anywhere along the top edge; it snaps into the corners and the centre.").font(text(12.0)).color(p.on_variant));
             }
             3 => {
                 ui.label(egui::RichText::new("Widgets live on your wallpaper, under every window. Drag them anywhere; right-click one to come back here.").font(text(12.0)).color(p.on_variant));

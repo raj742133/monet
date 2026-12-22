@@ -67,7 +67,7 @@ pub struct App {
     library: crate::library::Library,
     claude: std::sync::Arc<std::sync::Mutex<crate::claude::Usage>>,
     claude_act: std::sync::Arc<std::sync::Mutex<crate::claude::Activity>>,
-    /// Claude finished a run: project, seconds, when.
+    /// Claude finished a run: session, seconds, when.
     claude_note: Option<(String, u64, Instant)>,
     claude_seen: u64,
     notes: Notifications,
@@ -121,6 +121,9 @@ pub struct App {
     sheet: crate::sheets::Ui,
     /// Which page of the shade shows, to animate changes between them.
     shade_page: u8,
+    /// Height the shade's content wants; the card fits it up to the screen.
+    shade_h: f32,
+    qs_expanded: bool,
     mix_apps: Vec<crate::mixer::App>,
     mix_read: Instant,
     dock_passthrough: bool,
@@ -212,6 +215,7 @@ struct Island {
     results_open: bool,
     /// The Library view replaces "Up next" (0 liked, 1 playlists, 2 recent).
     lib_open: bool,
+    lyrics_open: bool,
     lib_tab: u8,
     /// The pointer touched the top edge: the island takes clicks until the
     /// pointer leaves it. Otherwise clicks fall through to what is below
@@ -223,6 +227,11 @@ struct Island {
     over_since: Option<Instant>,
     /// Dragging the island: pointer x and the island's offset when it began.
     drag: Option<(f32, f32)>,
+    /// The song last seen, and when it changed (the pill opens to show it).
+    track: (String, Instant),
+    /// The pointer resting on the pill itself, and whether it is opened up.
+    peek_since: Option<Instant>,
+    peek: bool,
 }
 
 impl App {
@@ -289,7 +298,7 @@ impl App {
                 last_caps: false,
                 caps_seen: false,
                 wheel_at: Instant::now(),
-                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None, over_since: None, drag: None },
+                expanded: std::env::var_os("MONET_ISLAND").is_some(), typing: false, left_at: None, query: String::new(), sent_query: String::new(), results_open: false, lib_open: false, lyrics_open: false, lib_tab: 0, armed: false, passthrough: false, top_since: None, over_since: None, drag: None, track: (String::new(), Instant::now()), peek_since: None, peek: false },
             covers: (0, None),
             hide_taskbar,
             last_raise: Instant::now() - Duration::from_secs(10),
@@ -316,6 +325,8 @@ impl App {
             ocr_rx: None,
             sheet: Default::default(),
             shade_page: 0,
+            shade_h: 0.0,
+            qs_expanded: apps::load_config().qs_expanded,
             mix_apps: Vec::new(),
             mix_read: Instant::now(),
             dl_polled: Instant::now(),
@@ -594,7 +605,7 @@ fn save_tray(t: &[PathBuf]) {
     }
 }
 
-fn debug_log(line: &str) {
+pub(crate) fn debug_log(line: &str) {
     if std::env::var_os("MONET_DEBUG").is_some() || std::env::var_os("MONET_FRAMES").is_some() {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-ui.log")) {
@@ -1100,7 +1111,9 @@ impl App {
             self.claude_note = None;
         }
         let claude_note = self.claude_note.clone();
-        let claude_run = act.running.then_some(act);
+        // The pill follows the longest-running session; the rest are counted.
+        let claude_sessions = act.running;
+        let claude_run = claude_sessions.first().cloned();
         // Everything the island is busy with, in priority order: the first is
         // the main pill, up to two more ride beside it as round bubbles (as on
         // Apple's and OnePlus' islands).
@@ -1123,39 +1136,62 @@ impl App {
         let mut open_shade = false;
         let mut open_settings = false;
         let (mut drag_started, mut drag_moved, mut drag_stopped) = (false, false, false);
+        // Compact by default. It opens a little while the pointer rests on it,
+        // and for a moment when the song changes.
+        if now.active && now.title != self.island.track.0 {
+            self.island.track = (now.title.clone(), Instant::now());
+        }
+        let age = self.island.track.1.elapsed();
+        let fresh = now.active && age < Duration::from_millis(3500);
+        if fresh {
+            ctx.request_repaint_after(Duration::from_millis(3500) - age);
+        }
+        let rest = self.island.peek_since.is_some_and(|s| s.elapsed() > Duration::from_millis(120));
+        // A dragged pill keeps the size it was picked up at.
+        let peek = if self.island.drag.is_some() { self.island.peek } else { rest };
+        self.island.peek = peek;
         let (collapsed_w, collapsed_h) = if hud.is_some() {
-            (300.0, 44.0)
+            (232.0, 36.0)
         } else if heads.is_some() {
-            (380.0, 66.0)
-        } else if alert.is_some() {
-            (260.0, 44.0)
+            (340.0, 62.0)
+        } else if let Some(a) = alert {
+            (match a {
+                Alert::CapsOn | Alert::CapsOff => 168.0,
+                Alert::Colour(_) | Alert::Awake(_) => 176.0,
+                Alert::TextCopied(_) => 222.0,
+                _ => 200.0,
+            }, 36.0)
         } else if dl_done.is_some() {
-            (320.0, 48.0)
+            (268.0, 44.0)
         } else if dl_now.is_some() {
-            (330.0, 44.0)
+            if peek { (300.0, 40.0) } else { (124.0, 32.0) }
         } else if claude_note.is_some() {
-            (340.0, 44.0)
+            (256.0, 40.0)
         } else if claude_run.is_some() {
-            (320.0, 40.0)
-        } else if timer.is_some() || now.active {
-            (280.0, 38.0)
+            if peek { (300.0, 36.0) } else { (if claude_sessions.len() > 1 { 136.0 } else { 112.0 }, 32.0) }
+        } else if timer.is_some() {
+            if peek { (168.0, 36.0) } else { (104.0, 32.0) }
+        } else if now.active {
+            if peek || (fresh && self.island.drag.is_none()) { (272.0, 36.0) } else { (92.0, 32.0) }
         } else {
-            (if weather.is_some() { 190.0 } else { 150.0 }, 36.0)
+            (if weather.is_some() { 140.0 } else { 92.0 }, 32.0)
         };
-        let collapsed_w = collapsed_w + dots * 14.0;
+        let collapsed_w = crate::motion::spring(ctx, Id::new("island_w"), collapsed_w + dots * 14.0, crate::motion::DEFAULT).max(60.0);
+        let collapsed_h = crate::motion::spring(ctx, Id::new("island_h"), collapsed_h, crate::motion::DEFAULT).max(24.0);
         let results = self.island.results_open && self.island.tab == Tab::Media;
         // Our own player lists what plays next under the search field.
         let up_next = if self.island.tab == Tab::Media && now.own { now.up_next.len().min(3) } else { 0 };
         let lib_view = self.island.lib_open && self.island.tab == Tab::Media && !results;
+        let lyrics_view = self.island.lyrics_open && self.island.tab == Tab::Media && !results && now.own;
         let claude_known = self.claude.lock().is_ok_and(|u| u.known);
         let (full_w, full_h) = (
             460.0,
-            if results || lib_view {
+            if results || lib_view || lyrics_view {
                 440.0
             } else if up_next > 0 {
                 236.0 + 30.0 + up_next as f32 * 44.0
-            } else if self.island.tab == Tab::System && claude_known {
-                236.0 + 34.0
+            } else if self.island.tab == Tab::System {
+                236.0 + if claude_known { 34.0 } else { 0.0 } + isl::sessions_height(claude_sessions.len())
             } else {
                 236.0
             },
@@ -1172,15 +1208,33 @@ impl App {
             let ppp = ctx.pixels_per_point().max(0.5);
             (cx / ppp, cy / ppp)
         };
-        // Dragged sideways it stays where the user put it.
-        let max_off = ((sw - ISLAND_W) / 2.0).max(0.0);
-        let island_x = self.island_x.clamp(-max_off, max_off);
-        let win = Rect::from_min_size(Pos2::new(((sw - ISLAND_W) / 2.0 + island_x).round(), 0.0), Vec2::new(ISLAND_W, ISLAND_H));
-        let pill = Rect::from_min_size(Pos2::new(win.center().x - w / 2.0, 6.0), Vec2::new(w, h));
+        // Dragged along the top it stays where the user put it, all the way into
+        // either corner. `island_x` is the pill's centre from the screen centre;
+        // bubbles sit on the side that faces the middle.
+        let reserve = bubbles.len() as f32 * 38.0 + if bubbles.is_empty() { 0.0 } else { 4.0 };
+        let left_side = self.island_x > 1.0;
+        let min_c = 6.0 + w / 2.0 + if left_side { reserve } else { 0.0 };
+        let max_c = sw - 6.0 - w / 2.0 - if left_side { 0.0 } else { reserve };
+        let cx_pill = (sw / 2.0 + self.island_x).clamp(min_c, max_c.max(min_c));
+        let win_x = (cx_pill - ISLAND_W / 2.0).clamp(0.0, (sw - ISLAND_W).max(0.0)).round();
+        let win = Rect::from_min_size(Pos2::new(win_x, 0.0), Vec2::new(ISLAND_W, ISLAND_H));
+        let pill = Rect::from_min_size(Pos2::new(cx_pill - w / 2.0, 6.0), Vec2::new(w, h));
         // Resting on the top edge for a moment (a quick flick up to a
         // browser tab does not count).
-        let bubble_c: Vec<Pos2> = (0..bubbles.len()).map(|i| Pos2::new(pill.right() + 8.0 + 19.0 + i as f32 * 44.0, pill.center().y)).collect();
-        let on_bubble = bubble_c.iter().any(|b| (*b - Pos2::new(cx, cy)).length() < 24.0);
+        let bubble_c: Vec<Pos2> = (0..bubbles.len()).map(|i| {
+            let d = 22.0 + i as f32 * 38.0;
+            Pos2::new(if left_side { pill.left() - d } else { pill.right() + d }, pill.center().y)
+        }).collect();
+        let on_bubble = bubble_c.iter().any(|b| (*b - Pos2::new(cx, cy)).length() < 21.0);
+        // Peeking follows the pill alone: growing moves the bubbles, so letting
+        // them open it would make it flicker.
+        if pill.expand(3.0).contains(Pos2::new(cx, cy)) && !expanded {
+            if self.island.peek_since.get_or_insert_with(Instant::now).elapsed() <= Duration::from_millis(120) {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+        } else {
+            self.island.peek_since = None;
+        }
         let on_edge = cy <= 2.0 && cx >= pill.left() - 80.0 && cx <= pill.right() + 80.0;
         let since = if on_edge { *self.island.top_since.get_or_insert_with(Instant::now) } else { self.island.top_since = None; Instant::now() };
         let at_top = on_edge && since.elapsed() > Duration::from_millis(250);
@@ -1201,7 +1255,7 @@ impl App {
         let lift = ((1.0 - vis) * (h + 14.0)).round();
         // A live pill rests semi-transparent so it stays out of the way, and turns solid under the pointer (the old rule faded it when hovered); idle it hides.
         // under it shows, and clicks go to the tab.
-        let interactive = over && (self.island.armed || file_drag || heads.is_some() || live);
+        let interactive = self.island.drag.is_some() || over && (self.island.armed || file_drag || heads.is_some() || live);
         let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if live && !over && !expanded && !self.island.armed && heads.is_none() { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
         if pill.expand(60.0).contains(Pos2::new(cx, cy)) || on_bubble {
             ctx.request_repaint_after(Duration::from_millis(if live || self.island.armed { 16 } else { 50 }));
@@ -1238,6 +1292,7 @@ impl App {
         let mut icon_loader = self.icon_loader.take();
         let search = self.media.search.lock().map(|s| s.clone()).unwrap_or_default();
         let lib = if island.lib_open { self.library.snapshot() } else { Default::default() };
+        let lyrics = if island.lyrics_open { self.media.lyrics.lock().map(|l| l.clone()).unwrap_or_default() } else { Default::default() };
         let claude = self.claude.lock().map(|u| *u).unwrap_or_default();
         let mut lib_send: Vec<crate::library::Cmd> = Vec::new();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-island"), builder, |vui, _| {
@@ -1275,46 +1330,46 @@ impl App {
                 let to_local = Vec2::new(-win.left(), -lift);
                 for (i, act) in bubbles.iter().enumerate() {
                     let c = bubble_c[i] + to_local;
-                    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(42.0)), Id::new(("island-bubble", i)), Sense::click());
-                    ui.painter().circle_filled(c, 19.0 + if resp.hovered() { 1.5 } else { 0.0 }, Color32::BLACK);
+                    let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(34.0)), Id::new(("island-bubble", i)), Sense::click());
+                    ui.painter().circle_filled(c, 16.0 + if resp.hovered() { 1.5 } else { 0.0 }, Color32::BLACK);
                     let t = ctx.input(|i| i.time) as f32;
                     match act {
                         isl::Act::Claude => {
                             let frac = claude_run.as_ref().and_then(|a| a.typical.map(|ty| a.elapsed as f32 / ty.max(1) as f32));
-                            isl::logo_claude(ui.painter(), c, 10.5, 0.7 + 0.3 * (t * 3.0).sin());
+                            isl::logo_claude(ui.painter(), c, 8.5, 0.7 + 0.3 * (t * 3.0).sin());
                             match (frac, claude_note.is_some()) {
-                                (_, true) => isl::arc(ui.painter(), c, 17.0, 1.0, 2.0, Color32::from_rgb(0x8B, 0xE0, 0x8A)),
-                                (Some(f), _) => isl::arc(ui.painter(), c, 17.0, f, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
-                                _ => isl::arc(ui.painter(), c, 17.0, 0.25, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
+                                (_, true) => isl::arc(ui.painter(), c, 14.0, 1.0, 2.0, Color32::from_rgb(0x8B, 0xE0, 0x8A)),
+                                (Some(f), _) => isl::arc(ui.painter(), c, 14.0, f, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
+                                _ => isl::arc(ui.painter(), c, 14.0, 0.25, 2.0, Color32::from_rgb(0xD9, 0x77, 0x57)),
                             }
                         }
                         isl::Act::Download { chromium } => {
                             if *chromium {
-                                isl::logo_chrome(ui.painter(), c, 10.0);
+                                isl::logo_chrome(ui.painter(), c, 8.0);
                             } else {
-                                isl::logo_download(ui.painter(), c, 10.0, &p);
+                                isl::logo_download(ui.painter(), c, 8.0, &p);
                             }
                             let spin = t * 4.0;
-                            let pts: Vec<Pos2> = (0..16).map(|k| c + Vec2::angled(spin + k as f32 * 0.1) * 17.0).collect();
+                            let pts: Vec<Pos2> = (0..16).map(|k| c + Vec2::angled(spin + k as f32 * 0.1) * 14.0).collect();
                             ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.primary)));
                         }
                         isl::Act::Timer => {
                             if let Some(tm) = timer {
-                                isl::ring(ui.painter(), c, 16.0, 3.0, 1.0 - tm.progress(), p.primary, Color32::from_gray(50));
+                                isl::ring(ui.painter(), c, 13.5, 2.5, 1.0 - tm.progress(), p.primary, Color32::from_gray(50));
                             }
                             ui.painter().text(c, Align2::CENTER_CENTER, "\u{E916}", crate::shade::icon(12.0), p.primary);
                         }
                         isl::Act::Media => {
                             match covers.1.as_ref() {
                                 Some(tex) => {
-                                    egui::Image::new(tex).corner_radius(13).paint_at(ui, Rect::from_center_size(c, Vec2::splat(26.0)));
+                                    egui::Image::new(tex).corner_radius(11).paint_at(ui, Rect::from_center_size(c, Vec2::splat(22.0)));
                                 }
                                 None => {
                                     ui.painter().text(c, Align2::CENTER_CENTER, "\u{E8D6}", crate::shade::icon(14.0), p.primary);
                                 }
                             }
                             if now.duration > 0.0 {
-                                isl::arc(ui.painter(), c, 17.0, now.position_now() / now.duration, 2.0, p.primary);
+                                isl::arc(ui.painter(), c, 14.0, now.position_now() / now.duration, 2.0, p.primary);
                             }
                         }
                     }
@@ -1338,6 +1393,10 @@ impl App {
                     } else {
                         toggle = true
                     }
+                }
+                // Nothing spills out of a pill that is still changing size.
+                if ease < 0.5 {
+                    ui.set_clip_rect(r);
                 }
                 // Privacy dots ride on the right edge of every collapsed state.
                 let mut right = r.right() - 14.0;
@@ -1369,18 +1428,18 @@ impl App {
                     let content = Rect::from_min_max(Pos2::new(inner.left(), inner.top() + 46.0), inner.max);
                     // Wheel flips pages (not over the search results list).
                     let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                    if hovered && wheel.abs() > 0.5 && !(island.tab == Tab::Media && island.results_open) && island.wheel_at.elapsed() > Duration::from_millis(220) {
+                    if hovered && wheel.abs() > 0.5 && !(island.tab == Tab::Media && (island.results_open || island.lib_open || island.lyrics_open)) && island.wheel_at.elapsed() > Duration::from_millis(220) {
                         let i = isl::TABS.iter().position(|t| t.0 == island.tab).unwrap_or(0) as i32;
                         let n = (i + if wheel < 0.0 { 1 } else { -1 }).clamp(0, isl::TABS.len() as i32 - 1);
                         island.tab = isl::TABS[n as usize].0;
                         island.wheel_at = Instant::now();
                     }
                     match island.tab {
-                        Tab::Media => isl::media(ui, &p, content, &now, covers.1.as_ref(), &mut island.query, island.results_open, &search, &mut send, (&mut island.lib_open, &mut island.lib_tab, &lib, &mut lib_send)),
+                        Tab::Media => isl::media(ui, &p, content, &now, covers.1.as_ref(), &mut island.query, island.results_open, &search, &mut send, (&mut island.lib_open, &mut island.lib_tab, &lib, &mut lib_send), (&mut island.lyrics_open, &lyrics)),
                         Tab::Calendar => isl::calendar(ui, &p, content, &mut island.cal_offset),
                         Tab::Weather => isl::weather(ui, &p, content, weather.as_ref()),
                         Tab::Timer => isl::timer(ui, &p, content, &mut island.timer),
-                        Tab::System => isl::system(ui, &p, content, &stats, sys.battery.map(|b| (b, sys.charging)), &claude),
+                        Tab::System => isl::system(ui, &p, content, &stats, sys.battery.map(|b| (b, sys.charging)), &claude, &claude_sessions),
                         Tab::Tray => {
                             let mut get = |_: &egui::Context, path: &PathBuf| icon_loader.as_mut().and_then(|l| l.get(path));
                             (open_file, remove_file, clear_tray) = isl::tray(ui, &p, content, &island.tray, &mut get, dragging);
@@ -1395,30 +1454,31 @@ impl App {
                         _ => "\u{EBB5}",
                     };
                     let accent = if kind == 2 { Color32::from_rgb(0x8B, 0xE0, 0x8A) } else { p.primary };
-                    ui.painter().text(Pos2::new(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(16.0), accent);
+                    ui.painter().text(Pos2::new(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(14.0), accent);
                     let shown = crate::motion::spring(ctx, Id::new(("hud", kind)), value, crate::motion::DEFAULT).clamp(0.0, 1.0);
-                    let track = Rect::from_min_max(Pos2::new(r.left() + 46.0, r.center().y - 3.0), Pos2::new(body.right() - 50.0, r.center().y + 3.0));
+                    let track = Rect::from_min_max(Pos2::new(r.left() + 38.0, r.center().y - 2.5), Pos2::new(body.right() - 44.0, r.center().y + 2.5));
                     ui.painter().rect_filled(track, CornerRadius::same(3), Color32::from_gray(60));
                     ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown, track.bottom())), CornerRadius::same(3), accent);
                     let label = if kind == 2 { format!("{}%", (value * 100.0).round() as i32) } else { format!("{}", (value * 100.0).round() as i32) };
-                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, label, crate::shade::medium(13.0), Color32::WHITE);
+                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, label, crate::shade::medium(12.5), Color32::WHITE);
                 } else if let Some(it) = heads.as_ref() {
                     // Heads-up notification.
-                    let ic = Rect::from_center_size(Pos2::new(r.left() + 33.0, r.center().y), Vec2::splat(34.0));
+                    let ic = Rect::from_center_size(Pos2::new(r.left() + 31.0, r.center().y), Vec2::splat(32.0));
                     match heads_icon.as_ref() {
                         Some(t) => {
                             ui.painter().image(t.id(), ic, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         }
                         None => {
-                            ui.painter().circle_filled(ic.center(), 17.0, p.primary);
-                            ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{EA8F}", icon_font(15.0), p.on_primary);
+                            ui.painter().circle_filled(ic.center(), 16.0, p.primary);
+                            ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{EA8F}", icon_font(14.0), p.on_primary);
                         }
                     }
                     let x = ic.right() + 12.0;
-                    ui.painter().text(Pos2::new(x, r.top() + 12.0), Align2::LEFT_TOP, clip(&it.app, 30), crate::shade::text(11.0), Color32::from_gray(170));
-                    ui.painter().text(Pos2::new(x, r.top() + 27.0), Align2::LEFT_TOP, clip(&it.title, 34), crate::shade::medium(13.5), Color32::WHITE);
-                    let b = it.body.replace('\n', " ");
-                    ui.painter().text(Pos2::new(x, r.top() + 45.0), Align2::LEFT_TOP, clip(&b, 44), crate::shade::text(11.0), Color32::from_gray(150));
+                    let room = (body.right() - 18.0 - x).max(0.0);
+                    let at = |dy: f32| Pos2::new(x, r.top() + dy);
+                    crate::sheets::line(ui.painter(), at(16.0), &it.app, crate::shade::text(10.5), Color32::from_gray(170), room);
+                    crate::sheets::line(ui.painter(), at(31.0), &it.title, crate::shade::medium(13.0), Color32::WHITE, room);
+                    crate::sheets::line(ui.painter(), at(47.0), &it.body.replace('\n', " "), crate::shade::text(11.0), Color32::from_gray(150), room);
                 } else if let Some(a) = alert {
                     let (glyph, label, col): (&str, String, Color32) = match a {
                         Alert::TimerDone => ("\u{E916}", "Focus session done".into(), p.primary),
@@ -1430,104 +1490,127 @@ impl App {
                         Alert::NoText => ("\u{E8E9}", "No text found there".into(), Color32::from_gray(150)),
                         Alert::Awake(on) => ("\u{E7F4}", if on { "Keep awake on".into() } else { "Keep awake off".into() }, if on { Color32::WHITE } else { Color32::from_gray(150) }),
                     };
-                    let c = Pos2::new(r.left() + 26.0, r.center().y);
+                    let c = Pos2::new(r.left() + 19.0, r.center().y);
                     if let Alert::Colour(rgb) = a {
-                        ui.painter().circle_filled(c, 14.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                        ui.painter().circle_stroke(c, 14.0, Stroke::new(1.5, Color32::from_gray(90)));
+                        ui.painter().circle_filled(c, 11.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        ui.painter().circle_stroke(c, 11.0, Stroke::new(1.5, Color32::from_gray(90)));
                     } else {
-                        ui.painter().circle_filled(c, 14.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });
+                        ui.painter().circle_filled(c, 11.0, if a == Alert::TimerDone { p.primary } else { Color32::from_gray(40) });
                     }
-                    ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(13.0), if a == Alert::TimerDone { p.on_primary } else { col });
-                    ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(13.5), col);
+                    ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon_font(11.0), if a == Alert::TimerDone { p.on_primary } else { col });
+                    ui.painter().text(Pos2::new(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(12.5), col);
                 } else if let Some((name, _, _)) = dl_done.as_ref() {
                     // Finished: the file's icon, its name, "Open".
-                    let ic = Rect::from_center_size(Pos2::new(r.left() + 26.0, r.center().y), Vec2::splat(26.0));
+                    let ic = Rect::from_center_size(Pos2::new(r.left() + 23.0, r.center().y), Vec2::splat(24.0));
                     match dl_icon.as_ref() {
                         Some(t) => {
                             ui.painter().image(t.id(), ic, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         }
                         None => {
-                            ui.painter().circle_filled(ic.center(), 13.0, p.primary);
-                            ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{E73E}", icon_font(12.0), p.on_primary);
+                            ui.painter().circle_filled(ic.center(), 12.0, p.primary);
+                            ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{E73E}", icon_font(11.0), p.on_primary);
                         }
                     }
-                    ui.painter().text(Pos2::new(r.left() + 48.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Downloaded", crate::shade::text(11.0), p.primary);
-                    ui.painter().text(Pos2::new(r.left() + 48.0, r.center().y + 8.0), Align2::LEFT_CENTER, clip(name, 26), crate::shade::medium(13.0), Color32::WHITE);
-                    let chip = Rect::from_min_size(Pos2::new(body.right() - 60.0, r.center().y - 13.0), Vec2::new(54.0, 26.0));
+                    ui.painter().text(Pos2::new(r.left() + 42.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Downloaded", crate::shade::text(10.5), p.primary);
+                    crate::sheets::line(ui.painter(), Pos2::new(r.left() + 42.0, r.center().y + 8.0), name, crate::shade::medium(12.5), Color32::WHITE, (body.right() - 70.0 - r.left() - 42.0).max(0.0));
+                    let chip = Rect::from_min_size(Pos2::new(body.right() - 60.0, r.center().y - 13.0), Vec2::new(52.0, 26.0));
                     ui.painter().rect_filled(chip, CornerRadius::same(13), p.primary);
                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, "Open", crate::shade::medium(12.0), p.on_primary);
                 } else if let Some(d) = dl_now.as_ref() {
                     // In progress: an indeterminate ring (browsers keep the total
-                    // to themselves), the name, and size and speed.
-                    let c = Pos2::new(r.left() + 25.0, r.center().y);
+                    // to themselves) and the size; the name and speed on hover.
+                    let c = Pos2::new(r.left() + 17.0, r.center().y);
                     let spin = ctx.input(|i| i.time) as f32 * 4.0;
                     if d.chromium {
-                        crate::island::logo_chrome(ui.painter(), c, 9.0);
+                        crate::island::logo_chrome(ui.painter(), c, 7.0);
                     } else {
-                        crate::island::logo_download(ui.painter(), c, 9.0, &p);
+                        crate::island::logo_download(ui.painter(), c, 7.0, &p);
                     }
-                    ui.painter().circle_stroke(c, 13.0, Stroke::new(2.0, Color32::from_gray(45)));
-                    let pts: Vec<Pos2> = (0..20).map(|k| c + Vec2::angled(spin + k as f32 * 0.09) * 13.0).collect();
-                    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.5, p.primary)));
-                    ui.painter().text(Pos2::new(c.x + 24.0, r.center().y), Align2::LEFT_CENTER, clip(&d.name, 18), crate::shade::medium(12.5), Color32::WHITE);
+                    ui.painter().circle_stroke(c, 10.5, Stroke::new(2.0, Color32::from_gray(45)));
+                    let pts: Vec<Pos2> = (0..20).map(|k| c + Vec2::angled(spin + k as f32 * 0.09) * 10.5).collect();
+                    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.primary)));
                     let mut stat = crate::downloads::size_text(d.size);
-                    if d.speed > 1000.0 {
+                    if peek && d.speed > 1000.0 {
                         stat = format!("{stat} · {}/s", crate::downloads::size_text(d.speed as u64));
                     }
                     if d.others > 0 {
                         stat = format!("+{} · {stat}", d.others);
                     }
-                    ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, stat, crate::shade::text(11.5), p.primary);
+                    let shown = ui.painter().text(Pos2::new(body.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, stat, crate::shade::text(11.0), p.primary);
+                    if peek {
+                        crate::sheets::line(ui.painter(), Pos2::new(c.x + 20.0, r.center().y), &d.name, crate::shade::medium(12.5), Color32::WHITE, (shown.left() - 10.0 - c.x - 20.0).max(0.0));
+                    }
                     ctx.request_repaint_after(Duration::from_millis(33));
                 } else if let Some((proj, secs, _)) = claude_note.as_ref() {
                     // Claude finished a run.
-                    let c = Pos2::new(r.left() + 26.0, r.center().y);
-                    crate::island::logo_claude(ui.painter(), c, 13.0, 1.0);
-                    ui.painter().circle_filled(c + Vec2::new(10.0, 10.0), 7.0, Color32::from_rgb(0x3D, 0xA5, 0x5D));
-                    ui.painter().text(c + Vec2::new(10.0, 10.0), Align2::CENTER_CENTER, "\u{E73E}", crate::shade::icon(8.0), Color32::WHITE);
-                    ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Claude finished", crate::shade::text(11.0), Color32::from_rgb(0xE8, 0x9A, 0x7C));
-                    ui.painter().text(Pos2::new(r.left() + 50.0, r.center().y + 8.0), Align2::LEFT_CENTER, clip(proj, 26), crate::shade::medium(13.0), Color32::WHITE);
-                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, crate::claude::duration(*secs), crate::shade::medium(13.0), Color32::WHITE);
+                    let c = Pos2::new(r.left() + 21.0, r.center().y);
+                    crate::island::logo_claude(ui.painter(), c, 11.0, 1.0);
+                    ui.painter().circle_filled(c + Vec2::new(8.0, 8.0), 6.0, Color32::from_rgb(0x3D, 0xA5, 0x5D));
+                    ui.painter().text(c + Vec2::new(8.0, 8.0), Align2::CENTER_CENTER, "\u{E73E}", crate::shade::icon(7.0), Color32::WHITE);
+                    ui.painter().text(Pos2::new(r.left() + 42.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Claude finished", crate::shade::text(10.5), Color32::from_rgb(0xE8, 0x9A, 0x7C));
+                    let took = ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, crate::claude::duration(*secs), crate::shade::medium(12.5), Color32::WHITE);
+                    crate::sheets::line(ui.painter(), Pos2::new(r.left() + 42.0, r.center().y + 8.0), proj, crate::shade::medium(12.5), Color32::WHITE, (took.left() - 10.0 - r.left() - 42.0).max(0.0));
                 } else if let Some(a) = claude_run.as_ref() {
-                    // Claude is working: project, time so far, and what is left.
-                    let c = Pos2::new(r.left() + 20.0, r.center().y);
+                    // Claude is working: the time so far; the project and what
+                    // is left on hover.
+                    let c = Pos2::new(r.left() + 17.0, r.center().y);
                     let pulse = 0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
-                    crate::island::logo_claude(ui.painter(), c, 11.0, pulse);
-                    ui.painter().text(Pos2::new(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, clip(&a.project, 16), crate::shade::medium(13.0), Color32::WHITE);
+                    crate::island::logo_claude(ui.painter(), c, 9.0, pulse);
                     let left = a.typical.map(|t| t.saturating_sub(a.elapsed));
                     let right = match left {
-                        Some(l) if l > 0 => format!("{} · ~{} left", crate::claude::duration(a.elapsed), crate::claude::duration(l)),
-                        Some(_) => format!("{} · running long", crate::claude::duration(a.elapsed)),
-                        None => crate::claude::duration(a.elapsed),
+                        Some(l) if l > 0 && peek => format!("{} · ~{} left", crate::claude::duration(a.elapsed), crate::claude::duration(l)),
+                        Some(0) if peek => format!("{} · running long", crate::claude::duration(a.elapsed)),
+                        _ => crate::claude::duration(a.elapsed),
                     };
-                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, right, crate::shade::text(11.5), Color32::from_rgb(0xE8, 0x9A, 0x7C));
+                    let shown = ui.painter().text(Pos2::new(body.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, right, crate::shade::text(11.0), Color32::from_rgb(0xE8, 0x9A, 0x7C));
+                    let more = claude_sessions.len() - 1;
+                    let mut room = shown.left() - 10.0;
+                    if more > 0 {
+                        let badge = Pos2::new(if peek { room - 10.0 } else { r.left() + 38.0 }, r.center().y);
+                        ui.painter().circle_filled(badge, 8.5, Color32::from_rgb(0xD9, 0x77, 0x57));
+                        let count = if peek { format!("+{more}") } else { (more + 1).to_string() };
+                        ui.painter().text(badge, Align2::CENTER_CENTER, count, crate::shade::medium(10.0), Color32::WHITE);
+                        room = badge.x - 14.0;
+                    }
+                    if peek {
+                        crate::sheets::line(ui.painter(), Pos2::new(r.left() + 34.0, r.center().y), &a.name, crate::shade::medium(12.5), Color32::WHITE, (room - r.left() - 34.0).max(0.0));
+                    }
                     ctx.request_repaint_after(Duration::from_millis(500));
                 } else if let Some(tm) = timer {
-                    let c = Pos2::new(r.left() + 22.0, r.center().y);
-                    crate::island::ring(ui.painter(), c, 9.0, 3.0, 1.0 - tm.progress(), p.primary, Color32::from_gray(55));
-                    ui.painter().text(Pos2::new(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, "Focus", crate::shade::medium(13.0), Color32::WHITE);
-                    ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::island::mmss(tm.remaining()), crate::shade::bold(14.0), p.primary);
+                    let c = Pos2::new(r.left() + 17.0, r.center().y);
+                    crate::island::ring(ui.painter(), c, 8.0, 2.5, 1.0 - tm.progress(), p.primary, Color32::from_gray(55));
+                    if peek {
+                        ui.painter().text(Pos2::new(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, "Focus", crate::shade::medium(12.5), Color32::WHITE);
+                    }
+                    ui.painter().text(Pos2::new(body.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, crate::island::mmss(tm.remaining()), crate::shade::bold(13.0), p.primary);
                     ctx.request_repaint_after(Duration::from_millis(250));
                 } else if now.active {
-                    let txt = if now.artist.is_empty() { now.title.clone() } else { format!("{} · {}", now.title, now.artist) };
-                    let mut tx = r.left() + 16.0;
-                    if let Some(t) = covers.1.as_ref() {
-                        let art = Rect::from_center_size(Pos2::new(r.left() + 21.0, r.center().y), Vec2::splat(26.0));
-                        egui::Image::new(t).corner_radius(8).paint_at(ui, art);
-                        tx = art.right() + 9.0;
+                    let art = Rect::from_center_size(Pos2::new(r.left() + 17.0, r.center().y), Vec2::splat(22.0));
+                    match covers.1.as_ref() {
+                        Some(t) => {
+                            egui::Image::new(t).corner_radius(7).paint_at(ui, art);
+                        }
+                        None => {
+                            ui.painter().text(art.center(), Align2::CENTER_CENTER, "\u{E8D6}", crate::shade::icon(13.0), p.primary);
+                        }
                     }
-                    ui.painter().with_clip_rect(Rect::from_min_max(r.min, Pos2::new(body.right() - 34.0, r.bottom()))).text(Pos2::new(tx, r.center().y), Align2::LEFT_CENTER, clip(&txt, 30), crate::shade::text(12.5), Color32::WHITE);
-                    crate::island::visualiser(ui, Pos2::new(body.right() - 6.0, r.center().y), peak, now.playing, p.primary);
+                    // The title only once there is room for it.
+                    let room = body.right() - 44.0 - art.right() - 9.0;
+                    if room > 60.0 {
+                        let txt = if now.artist.is_empty() { now.title.clone() } else { format!("{} · {}", now.title, now.artist) };
+                        crate::sheets::line(ui.painter(), Pos2::new(art.right() + 9.0, r.center().y), &txt, crate::shade::text(12.0), Color32::WHITE, room);
+                    }
+                    crate::island::visualiser(ui, Pos2::new(body.right() - 13.0, r.center().y), peak, now.playing, p.primary);
                 } else {
                     // Idle: clock, and the temperature when known.
                     match weather.as_ref() {
                         Some(wx) => {
-                            ui.painter().text(Pos2::new(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, clock_text(), crate::shade::medium(13.5), Color32::WHITE);
-                            ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, format!("{}°", wx.temp), crate::shade::medium(13.5), Color32::WHITE);
-                            crate::island::weather_icon(ui.painter(), Pos2::new(body.right() - 44.0, r.center().y), 9.0, wx.code, &p);
+                            ui.painter().text(Pos2::new(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, clock_text(), crate::shade::medium(13.0), Color32::WHITE);
+                            ui.painter().text(Pos2::new(body.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, format!("{}°", wx.temp), crate::shade::medium(13.0), Color32::WHITE);
+                            crate::island::weather_icon(ui.painter(), Pos2::new(body.right() - 39.0, r.center().y), 8.0, wx.code, &p);
                         }
                         None => {
-                            ui.painter().text(Pos2::new(body.center().x, r.center().y), Align2::CENTER_CENTER, clock_text(), crate::shade::medium(13.5), Color32::WHITE);
+                            ui.painter().text(Pos2::new(body.center().x, r.center().y), Align2::CENTER_CENTER, clock_text(), crate::shade::medium(13.0), Color32::WHITE);
                         }
                     }
                 }
@@ -1542,13 +1625,21 @@ impl App {
             let (cx, cy) = (cx / ppp, cy / ppp);
             hovered = interactive && cx >= pill.left() - 4.0 && cx <= pill.right() + 4.0 && cy <= 6.0 + h + 6.0;
             if drag_started {
-                self.island.drag = Some((cx, island_x));
+                self.island.drag = Some((cx, cx_pill - sw / 2.0));
             }
+            let max = (sw / 2.0 - 6.0 - w / 2.0).max(0.0);
             if drag_moved && let Some((x0, off0)) = self.island.drag {
-                self.island_x = (off0 + cx - x0).clamp(-max_off, max_off);
+                self.island_x = (off0 + cx - x0).clamp(-max, max);
                 hovered = true;
             }
-            if drag_stopped && self.island.drag.take().is_some() {
+            if (drag_stopped || !shell::left_button_down()) && self.island.drag.take().is_some() {
+                // Snap into the corners and to the centre. A corner is stored as
+                // the screen edge, so a pill of any width hugs it.
+                if self.island_x.abs() > max - 48.0 {
+                    self.island_x = (sw / 2.0).copysign(self.island_x);
+                } else if self.island_x.abs() < 28.0 {
+                    self.island_x = 0.0;
+                }
                 let mut c = apps::load_config();
                 c.island_x = self.island_x;
                 apps::save_config(&c);
@@ -1649,7 +1740,7 @@ impl App {
         let mut close = false;
         let mut out = crate::settings::Out::default();
         let lib = self.library.snapshot();
-        let vals = (self.config_autohide.clone(), self.island_autohide, self.claude_activity);
+        let vals = (self.config_autohide.clone(), self.island_autohide, self.claude_activity, if self.island_x > 1.0 { "right" } else if self.island_x < -1.0 { "left" } else { "centre" });
         let wall = self.wall_seed;
         let widgets = self.board.on.clone();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-settings"), builder, |vui, _| {
@@ -1660,7 +1751,7 @@ impl App {
                 close = true;
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, claude_activity: vals.2, library: &lib, widgets: &widgets };
+                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, island_place: vals.3, claude_activity: vals.2, library: &lib, widgets: &widgets };
                 out = crate::settings::show(ui, &p, &mut page, &mut look, wall, &v);
             });
         });
@@ -1678,7 +1769,7 @@ impl App {
             self.restyle();
         }
         // Read only when something changes: this runs on every frame.
-        let touched = out.autohide.is_some() || out.island_autohide.is_some() || out.claude_activity.is_some() || out.widgets.is_some() || out.tidy_widgets || out.reset_island;
+        let touched = out.autohide.is_some() || out.island_autohide.is_some() || out.claude_activity.is_some() || out.widgets.is_some() || out.tidy_widgets || out.island_place.is_some();
         let mut c = if touched { apps::load_config() } else { apps::Config::default() };
         let mut dirty = false;
         if let Some(a) = out.autohide {
@@ -1710,9 +1801,11 @@ impl App {
             self.tour = Some(crate::welcome::Tour { page: 0 });
             self.settings_win = None;
         }
-        if out.reset_island {
-            c.island_x = 0.0;
-            self.island_x = 0.0;
+        if let Some(place) = out.island_place.as_deref() {
+            // A corner is stored as the screen edge.
+            let half = screen(ctx).0 / 2.0;
+            self.island_x = match place { "left" => -half, "right" => half, _ => 0.0 };
+            c.island_x = self.island_x;
             dirty = true;
         }
         if dirty {
@@ -2824,6 +2917,8 @@ impl App {
         let mut sheet = std::mem::take(&mut self.sheet);
         let mut sheet_out = crate::sheets::Out::default();
         let mut page = self.shade_page;
+        let mut shade_h = self.shade_h;
+        let mut qs_expanded = self.qs_expanded;
         if mixer_open && self.mix_read.elapsed() > Duration::from_millis(1500) && !ctx.input(|i| i.pointer.any_down()) {
             self.mix_apps = crate::mixer::apps();
             self.mix_read = Instant::now();
@@ -2857,12 +2952,26 @@ impl App {
                 shell::force_foreground("Monet notifications");
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let r = Rect::from_min_size(ui.max_rect().min + Vec2::new(slide.round(), 0.0), Vec2::new(w, ui.max_rect().height())).shrink(6.0);
+                let full = Rect::from_min_size(ui.max_rect().min + Vec2::new(slide.round(), 0.0), Vec2::new(w, ui.max_rect().height())).shrink(6.0);
+                // The card is only as tall as what's in it, up to the screen.
+                let goal = if shade_h > 0.0 { shade_h.min(full.height()) } else { full.height() };
+                let card_id = Id::new("shade-h");
+                if shade < 0.2 {
+                    crate::motion::snap(ctx, card_id, goal);
+                }
+                let card_h = crate::motion::spring(ctx, card_id, goal, crate::motion::DEFAULT).min(full.height()).round();
+                let r = Rect::from_min_size(full.min, Vec2::new(full.width(), card_h));
+                // A click on the clear space under the card closes it too.
+                if opened_at.elapsed() > Duration::from_millis(400) && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !full.intersect(r).contains(at))) {
+                    close = true;
+                }
                 for k in 1..=3 {
                     ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(36 + k * 2), Color32::from_black_alpha(12));
                 }
                 ui.painter().rect_filled(r, CornerRadius::same(36), p.container_low);
-                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(20.0, 22.0))));
+                let pad = Vec2::new(20.0, 16.0);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(pad)));
+                inner.shrink_clip_rect(r);
                 inner.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
@@ -2876,7 +2985,9 @@ impl App {
                         power_open = !power_open;
                         power_armed = None;
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(12.0);
+                    // What the card needs besides the page itself.
+                    let chrome = pad.y * 2.0 + crate::shade::HEADER_H + 12.0;
                     // A new page slides in from the side while it fades up.
                     let now_page = if settings_open { 1 } else if power_open { 2 } else { sheet.open.map_or(0, |s| 3 + s as u8) };
                     let enter = Id::new("shade-page");
@@ -2891,6 +3002,7 @@ impl App {
                     if settings_open {
                         let o = crate::shade::settings_sheet(ui, &p, &mut look, &autohide, wall);
                         settings_out = Some(o);
+                        shade_h = full.height();
                         return;
                     }
                     if power_open {
@@ -2901,6 +3013,7 @@ impl App {
                         if let Some(action) = run {
                             power_run = Some(action);
                         }
+                        shade_h = chrome + ui.min_rect().height() + 8.0;
                         return;
                     }
                     if let Some(which) = sheet.open {
@@ -2912,65 +3025,82 @@ impl App {
                         };
                         mix_set = sheet_out.mix_set;
                         mix_mute = sheet_out.mix_mute;
+                        shade_h = full.height();
                         return;
                     }
-                    shade_action = crate::shade::quick_settings(ui, &p, &self.system, &self.net, awake);
-                    if now.active {
-                        ui.add_space(12.0);
-                        crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
-                    }
-                    if claude.known {
-                        ui.add_space(16.0);
-                        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-                        crate::island::claude_row(ui, &p, row.shrink2(Vec2::new(4.0, 0.0)), &claude, p.on_surface, p.on_variant, p.container_high);
-                    }
-                    ui.add_space(20.0);
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
-                    ui.painter().text(row.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Notifications", crate::shade::bold(18.0), p.on_surface);
-                    // Android 16's pill buttons.
-                    let mut x = row.right();
-                    for (label, key) in [("Clear all", "clear"), ("Manage", "manage")] {
-                        if key == "clear" && snapshot.items.is_empty() {
-                            continue;
-                        }
-                        let w = ui.painter().layout_no_wrap(label.into(), crate::shade::medium(12.5), p.on_surface).size().x + 28.0;
-                        let b = Rect::from_min_size(Pos2::new(x - w, row.top()), Vec2::new(w, 32.0));
-                        x -= w + 8.0;
-                        let resp = ui.interact(b, Id::new(("pill", key)), Sense::click());
-                        let (fill, ink) = if key == "clear" { (p.primary, p.on_primary) } else { (p.container_highest, p.on_surface) };
-                        ui.painter().rect_filled(b, CornerRadius::same(16), if resp.hovered() { crate::shade::mix(fill, ink, 0.1) } else { fill });
-                        ui.painter().text(b.center(), Align2::CENTER_CENTER, label, crate::shade::medium(12.5), ink);
-                        if resp.clicked() {
-                            if key == "clear" { clear = true } else { shell::open("ms-settings:notifications"); close = true }
-                        }
-                    }
-                    ui.add_space(12.0);
-                    if !snapshot.allowed {
-                        ui.label(egui::RichText::new("Allow notification access: Windows Settings > Privacy > Notifications.").color(p.on_variant));
-                        if ui.button("Open settings").clicked() {
-                            shell::open("ms-settings:privacy-notifications");
-                        }
-                    } else if snapshot.items.is_empty() {
-                        let (e, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
-                        ui.painter().text(e.center() - Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "\u{E7E7}", icon_font(30.0), p.on_variant.gamma_multiply(0.6));
-                        ui.painter().text(e.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "You're all caught up", FontId::proportional(14.0), p.on_variant);
-                    }
+                    // Everything under the header scrolls, so nothing can be
+                    // pushed out of reach on a short screen.
                     let list_top = ui.cursor().min.y;
                     let list_x = (ui.max_rect().left() - 4.0, ui.max_rect().right() + 4.0);
-                    let scrolled = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let width = ui.available_width();
+                    // The scroll bar sits in the card's padding, clear of the content.
+                    let lane = ui.available_rect_before_wrap();
+                    let lane = Rect::from_min_max(lane.min, Pos2::new(lane.right() + 11.0, lane.bottom()));
+                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(lane));
+                    let scrolled = egui::ScrollArea::vertical().id_salt("shade-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(width);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        shade_action = crate::shade::quick_settings(ui, &p, &self.system, &self.net, awake, &mut qs_expanded);
+                        if now.active {
+                            ui.add_space(8.0);
+                            crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
+                        }
+                        if claude.known {
+                            ui.add_space(10.0);
+                            let (row, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+                            crate::island::claude_row(ui, &p, row.shrink2(Vec2::new(4.0, 0.0)), &claude, p.on_surface, p.on_variant, p.container_high);
+                        }
+                        ui.add_space(12.0);
+                        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+                        ui.painter().text(row.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Notifications", crate::shade::bold(16.0), p.on_surface);
+                        // One pill only: anything beside it that leaves Monet gets
+                        // hit by mistake.
+                        if !groups.is_empty() {
+                            let w = ui.painter().layout_no_wrap("Clear all".into(), crate::shade::medium(12.0), p.on_primary).size().x + 32.0;
+                            let b = Rect::from_min_size(Pos2::new(row.right() - w, row.top()), Vec2::new(w, 30.0));
+                            let resp = ui.interact(b, Id::new("clear-all"), Sense::click());
+                            let fill = if resp.hovered() { crate::shade::mix(p.primary, p.on_primary, 0.1) } else { p.primary };
+                            ui.painter().rect_filled(b, CornerRadius::same(15), fill);
+                            ui.painter().text(b.center(), Align2::CENTER_CENTER, "Clear all", crate::shade::medium(12.0), p.on_primary);
+                            clear |= resp.clicked();
+                        }
+                        ui.add_space(8.0);
+                        if !snapshot.allowed {
+                            ui.label(egui::RichText::new("Allow notification access: Windows Settings > Privacy > Notifications.").color(p.on_variant));
+                            if ui.button("Open settings").clicked() {
+                                shell::open("ms-settings:privacy-notifications");
+                            }
+                        } else if groups.is_empty() {
+                            let (e, _) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::hover());
+                            ui.painter().text(e.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "\u{E7E7}", icon_font(24.0), p.on_variant.gamma_multiply(0.6));
+                            ui.painter().text(e.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "You're all caught up", FontId::proportional(13.0), p.on_variant);
+                        }
                         for (g, (app, items)) in groups.iter().enumerate() {
                             notification_group(ui, ctx, &p, app, items, icons[g].as_ref(), &mut dismiss, &mut open_app);
-                            ui.add_space(12.0);
+                            ui.add_space(10.0);
                         }
                     });
-                    // Cards scrolled under the header fade out instead of being cut.
-                    if scrolled.state.offset().y > 1.0 {
-                        for k in 0..10 {
-                            let y = list_top + k as f32 * 1.6;
-                            let a = 1.0 - k as f32 / 10.0;
-                            ui.painter().rect_filled(Rect::from_min_max(Pos2::new(list_x.0, y), Pos2::new(list_x.1, y + 1.6)), CornerRadius::ZERO, p.container_low.gamma_multiply(a));
+                    // Never down to the taskbar; a long list scrolls instead.
+                    shade_h = (chrome + scrolled.content_size.y).min(full.height() * 0.82);
+                    // Cards scrolled out of view fade out instead of being cut.
+                    let offset = scrolled.state.offset().y;
+                    let below = scrolled.content_size.y - scrolled.inner_rect.height() - offset;
+                    // A real gradient: stacked strips show as stripes.
+                    let fade = |from: f32, to: f32| {
+                        let mut mesh = egui::Mesh::default();
+                        for (y, ink) in [(from, p.container_low), (to, Color32::TRANSPARENT)] {
+                            mesh.colored_vertex(Pos2::new(list_x.0, y), ink);
+                            mesh.colored_vertex(Pos2::new(list_x.1, y), ink);
                         }
+                        mesh.add_triangle(0, 1, 2);
+                        mesh.add_triangle(1, 3, 2);
+                        ui.painter().add(mesh);
+                    };
+                    if offset > 1.0 {
+                        fade(list_top, list_top + 18.0);
+                    }
+                    if below > 1.0 {
+                        fade(scrolled.inner_rect.bottom(), scrolled.inner_rect.bottom() - 26.0);
                     }
                 });
             });
@@ -2978,6 +3108,13 @@ impl App {
         self.power_open = power_open;
         self.power_armed = power_armed;
         self.shade_page = page;
+        self.shade_h = shade_h;
+        if qs_expanded != self.qs_expanded {
+            self.qs_expanded = qs_expanded;
+            let mut c = apps::load_config();
+            c.qs_expanded = qs_expanded;
+            apps::save_config(&c);
+        }
         self.sheet = sheet;
         if sheet_out.back {
             self.sheet = Default::default();
@@ -3064,7 +3201,10 @@ impl App {
             self.notes.dismiss(id);
         }
         if clear {
-            self.notes.clear();
+            // Hide them at once; the next poll of Windows is up to 2s away.
+            let ids: Vec<u32> = snapshot.items.iter().map(|it| it.id).collect();
+            self.gone_notes.extend(&ids);
+            self.notes.clear(&ids);
         }
         for c in send {
             self.media.send(c);
@@ -3164,7 +3304,7 @@ impl App {
 /// A group of notifications from one app: header, then swipeable cards.
 fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: &str, items: &[crate::notifications::Item], icon: Option<&TextureHandle>, dismiss: &mut Vec<u32>, open_app: &mut Option<String>) {
     let width = ui.available_width();
-    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
+    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
     let ic = Rect::from_center_size(head.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(20.0));
     match icon {
         Some(t) => {
@@ -3186,11 +3326,14 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
     let held: Option<(usize, f32)> = ctx.data(|d| d.get_temp(group.with("held")));
     let bump_at: Option<f64> = ctx.data(|d| d.get_temp(group.with("bump")));
     let mut held_now: Option<(usize, f32)> = None;
-    for (k, it) in items.iter().enumerate() {
+    // A chatty app shows its two newest; the rest fold behind one chip.
+    let unfolded: bool = ctx.data(|d| d.get_temp(group.with("open"))).unwrap_or(false);
+    let shown = if unfolded || items.len() <= 3 { items.len() } else { 2 };
+    for (k, it) in items.iter().take(shown).enumerate() {
         let first = k == 0;
-        let last = k == items.len() - 1;
+        let last = k == shown - 1;
         let body = it.body.replace('\n', " ");
-        let full_h = if body.is_empty() { 58.0 } else { 76.0 };
+        let full_h = if body.is_empty() { 48.0 } else { 62.0 };
         let id = Id::new(("swipe", it.id));
         let leave: Option<(f32, f64)> = ctx.data(|d| d.get_temp(id.with("leave")));
         // Leaving: fly out (180 ms), then the gap closes (240 ms).
@@ -3260,15 +3403,22 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(Pos2::new(f32::NEG_INFINITY, slot.top()), Pos2::new(f32::INFINITY, slot.top() + h + 2.0))));
         painter.rect_filled(rect, radius, (if resp.hovered() || resp.dragged() { p.container_high } else { p.container }).gamma_multiply(fade));
         let x = rect.left() + 18.0;
-        painter.text(Pos2::new(x, rect.top() + 14.0), Align2::LEFT_TOP, clip(&it.title, 38), FontId::proportional(14.5), p.on_surface.gamma_multiply(fade));
+        let titles = painter.with_clip_rect(painter.clip_rect().intersect(Rect::everything_left_of(rect.right() - 40.0)));
+        titles.text(Pos2::new(x, rect.top() + if body.is_empty() { 15.0 } else { 11.0 }), Align2::LEFT_TOP, clip(&it.title, 36), FontId::proportional(14.0), p.on_surface.gamma_multiply(fade));
         if !body.is_empty() {
-            painter.text(Pos2::new(x, rect.top() + 38.0), Align2::LEFT_TOP, clip(&body, 46), FontId::proportional(12.5), p.on_variant.gamma_multiply(fade));
+            painter.text(Pos2::new(x, rect.top() + 34.0), Align2::LEFT_TOP, clip(&body, 46), FontId::proportional(12.5), p.on_variant.gamma_multiply(fade));
         }
-        let x_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-22.0, 22.0), Vec2::splat(26.0));
+        let x_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-22.0, 22.0), Vec2::splat(36.0));
         let xr = ui.interact(x_rect, Id::new(("dismiss", it.id)), Sense::click());
-        if (resp.hovered() || xr.hovered()) && leave.is_none() {
-            painter.circle_filled(x_rect.center(), 13.0, if xr.hovered() { p.primary_container } else { p.container_high });
-            painter.text(x_rect.center(), Align2::CENTER_CENTER, "\u{E711}", icon_font(10.0), p.on_variant);
+        if leave.is_none() {
+            if xr.hovered() {
+                painter.circle_filled(x_rect.center(), 13.0, p.primary_container);
+            }
+            let ink = if resp.hovered() || xr.hovered() { p.on_surface } else { p.on_variant.gamma_multiply(0.55) };
+            painter.text(x_rect.center(), Align2::CENTER_CENTER, "\u{E711}", icon_font(10.0), ink.gamma_multiply(fade));
+        }
+        if xr.clicked() || resp.clicked() {
+            debug_log(&format!("note click {} x={} card={} at {:?}", it.id, xr.clicked(), resp.clicked(), ctx.input(|i| i.pointer.interact_pos())));
         }
         if xr.clicked() && leave.is_none() {
             ctx.data_mut(|d| d.insert_temp(id.with("leave"), (1.0f32, now_t)));
@@ -3285,6 +3435,18 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
         }
         None => d.remove::<(usize, f32)>(group.with("held")),
     });
+    if items.len() > 3 {
+        let label = if unfolded { "Show less".to_owned() } else { format!("Show {} more", items.len() - shown) };
+        let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+        let w = ui.painter().layout_no_wrap(label.clone(), crate::shade::medium(12.0), p.on_surface).size().x + 28.0;
+        let chip = Rect::from_center_size(strip.center() + Vec2::new(0.0, 2.0), Vec2::new(w, 26.0));
+        let resp = ui.interact(chip, group.with("more"), Sense::click());
+        ui.painter().rect_filled(chip, CornerRadius::same(13), if resp.hovered() { crate::shade::mix(p.container_high, p.on_surface, 0.08) } else { p.container_high });
+        ui.painter().text(chip.center(), Align2::CENTER_CENTER, label, crate::shade::medium(12.0), p.primary);
+        if resp.clicked() {
+            ctx.data_mut(|d| d.insert_temp(group.with("open"), !unfolded));
+        }
+    }
 }
 
 

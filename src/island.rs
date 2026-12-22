@@ -121,8 +121,9 @@ pub fn tabs(ui: &mut egui::Ui, p: &Palette, r: Rect, tab: &mut Tab) {
 #[allow(clippy::too_many_arguments)]
 type LibArgs<'a> = (&'a mut bool, &'a mut u8, &'a crate::library::State, &'a mut Vec<crate::library::Cmd>);
 
-pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: Option<&TextureHandle>, query: &mut String, results_open: bool, search: &Search, send: &mut Vec<Cmd>, lib: LibArgs) {
+pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: Option<&TextureHandle>, query: &mut String, results_open: bool, search: &Search, send: &mut Vec<Cmd>, lib: LibArgs, lyr: (&mut bool, &crate::media::Lyrics)) {
     let (lib_open, lib_tab, lib_state, lib_send) = lib;
+    let (lyrics_open, lyrics) = lyr;
     let ctx = ui.ctx().clone();
     let art = Rect::from_min_size(r.min + Vec2::new(4.0, 2.0), Vec2::splat(76.0));
     match cover {
@@ -186,6 +187,41 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
             }
             resp.on_hover_text(tip);
         }
+        let sleep_tip = match now.sleep {
+            crate::media::Sleep::Off => "Sleep timer".to_string(),
+            crate::media::Sleep::In(_, until) => format!("Stops in {} min  \u{00B7}  click to change", until.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60)),
+            crate::media::Sleep::AfterSong => "Stops after this song".to_string(),
+        };
+        for (k, (glyph, on, tip)) in [("\u{E8A5}", *lyrics_open, "Lyrics".to_string()), ("\u{E708}", now.sleep != crate::media::Sleep::Off, sleep_tip)].into_iter().enumerate() {
+            let c = Pos2::new(tx + 270.0 + k as f32 * 42.0, y);
+            let id = Id::new(("extra", k));
+            let rect = Rect::from_center_size(c, Vec2::new(34.0, 32.0));
+            let resp = ui.interact(rect, id, Sense::click());
+            let onf = spring(&ctx, id.with("on"), if on { 1.0 } else { 0.0 }, motion::FAST);
+            let fill = mix(if resp.hovered() { Color32::from_gray(58) } else { DIM }, p.secondary_container, onf);
+            ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+            let col = mix(GREY, p.on_secondary_container, onf);
+            // A running timer shows the minutes left in place of the moon.
+            match now.sleep {
+                crate::media::Sleep::In(_, until) if k == 1 => {
+                    let mins = until.saturating_duration_since(std::time::Instant::now()).as_secs().div_ceil(60);
+                    ui.painter().text(c, Align2::CENTER_CENTER, mins.to_string(), medium(12.0), col);
+                }
+                _ => {
+                    ui.painter().text(c, Align2::CENTER_CENTER, glyph, icon(14.0), col);
+                }
+            }
+            if resp.clicked() {
+                if k == 0 {
+                    *lyrics_open = !*lyrics_open;
+                    *lib_open = false;
+                    query.clear();
+                } else {
+                    send.push(Cmd::CycleSleep);
+                }
+            }
+            resp.on_hover_text(tip);
+        }
     }
     // Progress.
     if now.active && now.duration > 0.0 {
@@ -215,6 +251,7 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
         if resp.clicked() {
             *lib_open = !*lib_open;
             if *lib_open {
+                *lyrics_open = false;
                 query.clear();
                 if matches!(lib_state.status, crate::library::Status::Unknown | crate::library::Status::Failed(_)) {
                     lib_send.push(crate::library::Cmd::Load);
@@ -230,7 +267,37 @@ pub fn media(ui: &mut egui::Ui, p: &Palette, r: Rect, now: &NowPlaying, cover: O
         Vec2::new(field.width() - 44.0, field.height()),
         egui::TextEdit::singleline(query).hint_text("Search YouTube Music").frame(egui::Frame::NONE).font(text(13.5)).text_color(WHITE).vertical_align(egui::Align::Center),
     );
-    if !results_open && *lib_open {
+    if !results_open && *lyrics_open && now.own {
+        if lyrics.id != now.id {
+            send.push(Cmd::Lyrics(now.id.clone()));
+        }
+        let area = Rect::from_min_max(Pos2::new(r.left() - 4.0, field.bottom() + 10.0), Pos2::new(r.right() + 4.0, r.bottom()));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        child.set_clip_rect(area);
+        // A new song starts from the top.
+        egui::ScrollArea::vertical().id_salt(("lyrics", &lyrics.id)).auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.vertical_centered(|ui| {
+                if lyrics.id != now.id || lyrics.busy {
+                    ui.add_space(30.0);
+                    ui.label(egui::RichText::new("Looking for lyrics\u{2026}").font(text(13.0)).color(GREY));
+                } else if lyrics.text.is_empty() {
+                    ui.add_space(30.0);
+                    ui.label(egui::RichText::new("No lyrics for this song").font(text(13.0)).color(GREY));
+                } else {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for line in lyrics.text.lines() {
+                        if line.trim().is_empty() {
+                            ui.add_space(8.0);
+                        } else {
+                            ui.label(egui::RichText::new(line.trim_end()).font(medium(15.0)).color(WHITE));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&lyrics.source).font(text(11.0)).color(GREY));
+                }
+            });
+        });
+    } else if !results_open && *lib_open {
         let area = Rect::from_min_max(Pos2::new(r.left() - 4.0, field.bottom() + 10.0), Pos2::new(r.right() + 4.0, r.bottom()));
         library(ui, p, area, lib_tab, lib_state, send, lib_send);
     } else if !results_open && now.own && !now.up_next.is_empty() {
@@ -509,8 +576,15 @@ pub fn timer(ui: &mut egui::Ui, p: &Palette, r: Rect, timer: &mut Option<Timer>)
     }
 }
 
+const SESSION_ROWS: usize = 4;
+
+/// The room the System page needs for its list of working Claude sessions.
+pub fn sessions_height(n: usize) -> f32 {
+    n.min(SESSION_ROWS) as f32 * 22.0
+}
+
 /// System page: rings for CPU, memory, disk and battery.
-pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Option<(u8, bool)>, claude: &crate::claude::Usage) {
+pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Option<(u8, bool)>, claude: &crate::claude::Usage, sessions: &[crate::claude::Session]) {
     let ctx = ui.ctx().clone();
     let mut items: Vec<(&str, f32, String, String)> = vec![
         ("CPU", s.cpu, format!("{}%", (s.cpu * 100.0).round()), String::new()),
@@ -530,6 +604,20 @@ pub fn system(ui: &mut egui::Ui, p: &Palette, r: Rect, s: &Stats, battery: Optio
         ui.painter().text(c, Align2::CENTER_CENTER, big, medium(15.0), WHITE);
         ui.painter().text(Pos2::new(c.x, r.top() + 112.0), Align2::CENTER_CENTER, *label, medium(12.5), WHITE);
         ui.painter().text(Pos2::new(c.x, r.top() + 130.0), Align2::CENTER_CENTER, small, text(11.0), if warn { col } else { GREY });
+    }
+    // Who is working, one row each, above the usage bar (or the uptime).
+    let shown = sessions.len().min(SESSION_ROWS);
+    let top = r.bottom() - if claude.known { 34.0 } else { 20.0 } - sessions_height(sessions.len());
+    for (i, a) in sessions.iter().take(shown).enumerate() {
+        let y = top + 12.0 + i as f32 * 22.0;
+        ui.painter().circle_filled(Pos2::new(r.left() + 6.0, y), 3.5, Color32::from_rgb(0xD9, 0x77, 0x57));
+        let time = ui.painter().text(Pos2::new(r.right(), y), Align2::RIGHT_CENTER, crate::claude::duration(a.elapsed), text(11.0), GREY);
+        let mut right = time.left() - 10.0;
+        if a.name != a.project {
+            let folder = ui.painter().text(Pos2::new(right, y), Align2::RIGHT_CENTER, &a.project, text(11.0), Color32::from_gray(110));
+            right = folder.left() - 10.0;
+        }
+        crate::sheets::line(ui.painter(), Pos2::new(r.left() + 20.0, y), &a.name, medium(12.5), WHITE, (right - r.left() - 20.0).max(0.0));
     }
     if claude.known {
         claude_row(ui, p, Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 30.0), r.max), claude, WHITE, GREY, Color32::from_gray(40));

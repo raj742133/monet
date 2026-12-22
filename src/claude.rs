@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -249,6 +249,25 @@ mod tests {
     }
 
     #[test]
+    fn sessions_are_followed_apart() {
+        let log = |title: &str, stop: &str| {
+            let text = format!(
+                "{{\"type\":\"custom-title\",\"customTitle\":\"{title}\"}}\n{{\"type\":\"ai-title\",\"aiTitle\":\"generated\"}}\n{{\"type\":\"assistant\",\"cwd\":\"C:\\\\work\\\\app\",\"message\":{{\"stop_reason\":\"{stop}\"}}}}\n"
+            );
+            read_lines(text.as_bytes())
+        };
+        let start = std::time::Instant::now();
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("b"));
+        let mut t = Tracker::default();
+        assert!(t.step(&[(a.clone(), 0, log("First", "tool_use")), (b.clone(), 1, log("Second", "tool_use"))], start).is_empty());
+        let names: Vec<String> = t.sessions(&HashMap::new(), start).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Second", "First"]); // longest-running first
+        let done = t.step(&[(a.clone(), 0, log("First", "end_turn")), (b, 2, log("Second", "tool_use"))], start + Duration::from_secs(60));
+        assert_eq!(done, [("First".to_owned(), "app".to_owned(), 60)]);
+        assert_eq!(t.sessions(&HashMap::new(), start + Duration::from_secs(60)).len(), 1);
+    }
+
+    #[test]
     #[ignore = "reads this PC's Claude Code logs"]
     fn probe_logs() {
         let t = std::time::Instant::now();
@@ -261,15 +280,23 @@ mod tests {
     }
 }
 
-/// What Claude Code is doing right now, from its logs: the project, how long
-/// this run has gone on, and how long runs in this project usually take.
+/// One Claude Code session that is working right now.
 #[derive(Clone, Default, Debug, PartialEq)]
-pub struct Activity {
-    pub running: bool,
+pub struct Session {
+    /// The session's title, or its project folder until it has one.
+    pub name: String,
     pub project: String,
     pub elapsed: u64,
+    /// How long runs in this project usually take.
     pub typical: Option<u64>,
-    /// The latest finished run: project, seconds, counter (changes per run).
+}
+
+/// What Claude Code is doing right now, from its logs (one log per session).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Activity {
+    /// The sessions working now, longest-running first.
+    pub running: Vec<Session>,
+    /// The latest finished run: session, seconds, counter (changes per run).
     pub finished: Option<(String, u64, u64)>,
 }
 
@@ -290,53 +317,138 @@ fn typical(runs: &HashMap<String, Vec<u64>>, project: &str) -> Option<u64> {
     Some(v[v.len() / 2])
 }
 
-/// The newest log: path, seconds since it was written.
-fn newest_log() -> Option<(PathBuf, u64)> {
-    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".claude").join("projects");
-    let mut best: Option<(PathBuf, SystemTime)> = None;
-    for dir in std::fs::read_dir(root).ok()?.flatten() {
+/// Logs written in the last five minutes: path, seconds since the write.
+fn recent_logs() -> Vec<(PathBuf, u64)> {
+    let Some(home) = std::env::var_os("USERPROFILE") else { return Vec::new() };
+    let root = PathBuf::from(home).join(".claude").join("projects");
+    let mut out = Vec::new();
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
         for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
             let path = f.path();
             if path.extension().is_none_or(|e| e != "jsonl") {
                 continue;
             }
-            let Ok(m) = f.metadata().and_then(|m| m.modified()) else { continue };
-            if best.as_ref().is_none_or(|b| m > b.1) {
-                best = Some((path, m));
+            // The entry's own times can be stale while the file is open.
+            let Ok(m) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+            let idle = SystemTime::now().duration_since(m).map_or(0, |d| d.as_secs());
+            if idle < 300 {
+                out.push((path, idle));
             }
         }
     }
-    let (path, m) = best?;
-    Some((path, SystemTime::now().duration_since(m).map_or(0, |d| d.as_secs())))
+    out
 }
 
-/// The project folder name and whether the last reply ended its turn, from
-/// the end of a log.
-fn tail_info(path: &PathBuf) -> (Option<String>, bool) {
-    let Ok(mut f) = File::open(path) else { return (None, false) };
-    let len = f.metadata().map_or(0, |m| m.len());
-    let from = len.saturating_sub(96 * 1024);
-    if f.seek(SeekFrom::Start(from)).is_err() {
-        return (None, false);
-    }
-    let mut buf = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut f, &mut buf);
-    let (mut cwd, mut ended) = (None, false);
+/// What one end of a log says about its session.
+#[derive(Default, Debug)]
+struct Tail {
+    project: Option<String>,
+    /// The last reply ended its turn.
+    ended: bool,
+    /// The person stopped the last turn.
+    stopped: bool,
+    /// Rank and title: a given name beats the generated one.
+    title: Option<(u8, String)>,
+}
+
+fn title_of(v: &serde_json::Value) -> Option<(u8, String)> {
+    let (rank, key) = match v.get("type")?.as_str()? {
+        "custom-title" => (2, "customTitle"),
+        "agent-name" => (1, "agentName"),
+        "ai-title" => (0, "aiTitle"),
+        _ => return None,
+    };
+    let title = v.get(key)?.as_str()?.trim();
+    (!title.is_empty()).then(|| (rank, title.to_owned()))
+}
+
+/// Reads a piece of a log from its newest line backwards.
+fn read_lines(buf: &[u8]) -> Tail {
+    const TITLES: [&[u8]; 3] = [b"{\"type\":\"custom-title\"", b"{\"type\":\"agent-name\"", b"{\"type\":\"ai-title\""];
+    let mut t = Tail::default();
+    let mut known = false;
     for line in buf.split(|b| *b == b'\n').rev() {
-        if line.len() < 20 {
+        // Once the turn's state is known only the titles are still wanted.
+        if line.len() < 20 || (known && !TITLES.iter().any(|p| line.starts_with(p))) {
             continue;
         }
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
-        if cwd.is_none() {
-            cwd = v.get("cwd").and_then(|c| c.as_str()).and_then(|c| c.rsplit(['\\', '/']).find(|s| !s.is_empty())).map(str::to_owned);
+        if let Some(found) = title_of(&v) {
+            if t.title.as_ref().is_none_or(|old| found.0 > old.0) {
+                t.title = Some(found);
+            }
+            continue;
+        }
+        if t.project.is_none() {
+            t.project = v.get("cwd").and_then(|c| c.as_str()).and_then(|c| c.rsplit(['\\', '/']).find(|s| !s.is_empty())).map(str::to_owned);
         }
         // The last assistant or user record says whether the turn is over.
-        if matches!(v.get("type").and_then(|t| t.as_str()), Some("assistant" | "user")) && !ended && cwd.is_some() {
-            ended = v.get("type").and_then(|t| t.as_str()) == Some("assistant") && v.pointer("/message/stop_reason").and_then(|s| s.as_str()) == Some("end_turn");
-            break;
+        let kind = v.get("type").and_then(|k| k.as_str());
+        if !known && matches!(kind, Some("assistant" | "user")) && t.project.is_some() {
+            known = true;
+            t.ended = kind == Some("assistant") && v.pointer("/message/stop_reason").and_then(|s| s.as_str()) == Some("end_turn");
+            let said = v.pointer("/message/content/0/text").or_else(|| v.pointer("/message/content")).and_then(|c| c.as_str());
+            t.stopped = kind == Some("user") && said.is_some_and(|c| c.starts_with("[Request interrupted by user"));
         }
     }
-    (cwd, ended)
+    t
+}
+
+/// Up to `len` bytes of a file, from its end or its start.
+fn read_piece(path: &Path, len: u64, from_end: bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let Ok(mut f) = File::open(path) else { return buf };
+    let size = f.metadata().map_or(0, |m| m.len());
+    if from_end && f.seek(SeekFrom::Start(size.saturating_sub(len))).is_err() {
+        return buf;
+    }
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, len), &mut buf);
+    buf
+}
+
+struct Run {
+    since: std::time::Instant,
+    name: String,
+    project: String,
+}
+
+/// Follows every session at once: who is working, and who just finished.
+#[derive(Default)]
+struct Tracker {
+    runs: HashMap<PathBuf, Run>,
+}
+
+impl Tracker {
+    /// Takes the recent logs (path, idle seconds, tail) and returns the runs
+    /// that finished since the last call: session, project, seconds.
+    fn step(&mut self, seen: &[(PathBuf, u64, Tail)], now: std::time::Instant) -> Vec<(String, String, u64)> {
+        let mut done = Vec::new();
+        for (path, idle, tail) in seen {
+            let Some(project) = tail.project.as_ref() else { continue };
+            let name = tail.title.as_ref().map_or(project, |t| &t.1);
+            if !tail.ended && !tail.stopped && (*idle < 20 || self.runs.contains_key(path)) && *idle < 180 {
+                let run = self.runs.entry(path.clone()).or_insert_with(|| Run { since: now - Duration::from_secs(*idle), name: name.clone(), project: project.clone() });
+                run.name = name.clone();
+            } else if let Some(run) = self.runs.remove(path) {
+                // Finished (turn ended), stopped, or stalled.
+                let secs = (now - run.since).as_secs().saturating_sub((*idle).min(30));
+                if tail.ended && secs >= 10 {
+                    done.push((name.clone(), run.project, secs));
+                }
+            }
+        }
+        // Logs no longer recent are long stalled.
+        self.runs.retain(|path, _| seen.iter().any(|s| &s.0 == path));
+        done
+    }
+
+    fn sessions(&self, runs: &HashMap<String, Vec<u64>>, now: std::time::Instant) -> Vec<Session> {
+        let mut v: Vec<&Run> = self.runs.values().collect();
+        v.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.name.cmp(&b.name)));
+        v.into_iter()
+            .map(|r| Session { name: r.name.clone(), project: r.project.clone(), elapsed: (now - r.since).as_secs(), typical: typical(runs, &r.project) })
+            .collect()
+    }
 }
 
 pub fn start_activity(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Activity>> {
@@ -344,53 +456,44 @@ pub fn start_activity(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Activity>> 
     let o = out.clone();
     let _ = thread::Builder::new().name("monet-claude-activity".into()).spawn(move || {
         let mut runs = load_runs();
-        let mut since: Option<std::time::Instant> = None;
+        let mut tracker = Tracker::default();
+        let mut titles: HashMap<PathBuf, Option<(u8, String)>> = HashMap::new();
         let mut counter = 0u64;
-        let mut project = String::new();
         let mut finished: Option<(String, u64, u64)> = None;
         loop {
-            let mut changed = false;
-            let seen = newest_log();
-            let idle = seen.as_ref().map_or(u64::MAX, |s| s.1);
-            let info = seen.as_ref().filter(|s| s.1 < 300).map(|s| tail_info(&s.0));
-            let working = idle < 20 && info.as_ref().is_some_and(|i| !i.1 || idle < 4);
-            if let (true, Some((Some(name), _))) = (working, info.as_ref()) {
-                if since.is_none() {
-                    since = Some(std::time::Instant::now() - Duration::from_secs(idle));
-                    project = name.clone();
-                }
-            } else if let Some(start) = since {
-                // Finished (turn ended) or stalled (idle for good).
-                let done = info.as_ref().is_some_and(|i| i.1) || idle >= 180;
-                if done {
-                    let secs = start.elapsed().as_secs().saturating_sub(idle.min(30));
-                    since = None;
-                    if secs >= 10 && info.as_ref().is_some_and(|i| i.1) {
-                        counter += 1;
-                        finished = Some((project.clone(), secs, counter));
-                        let v = runs.entry(project.clone()).or_default();
-                        v.push(secs);
-                        if v.len() > 20 {
-                            v.remove(0);
-                        }
-                        if let Some(p) = runs_path() {
-                            let _ = std::fs::write(p, serde_json::to_string(&runs).unwrap_or_default());
-                        }
+            let seen: Vec<(PathBuf, u64, Tail)> = recent_logs()
+                .into_iter()
+                .map(|(path, idle)| {
+                    let mut tail = read_lines(&read_piece(&path, 96 * 1024, true));
+                    // A title written long ago is looked up once at the start.
+                    let known = titles.entry(path.clone()).or_insert_with(|| read_lines(&read_piece(&path, 64 * 1024, false)).title);
+                    if let Some(t) = tail.title.take()
+                        && known.as_ref().is_none_or(|k| t.0 >= k.0)
+                    {
+                        *known = Some(t);
                     }
-                    changed = true;
+                    tail.title = known.clone();
+                    (path, idle, tail)
+                })
+                .collect();
+            let now = std::time::Instant::now();
+            for (name, project, secs) in tracker.step(&seen, now) {
+                counter += 1;
+                finished = Some((name, secs, counter));
+                let v = runs.entry(project).or_default();
+                v.push(secs);
+                if v.len() > 20 {
+                    v.remove(0);
+                }
+                if let Some(p) = runs_path() {
+                    let _ = std::fs::write(p, serde_json::to_string(&runs).unwrap_or_default());
                 }
             }
-            let now = Activity {
-                running: since.is_some(),
-                project: project.clone(),
-                elapsed: since.map_or(0, |s| s.elapsed().as_secs()),
-                typical: typical(&runs, &project),
-                finished: finished.clone(),
-            };
+            let activity = Activity { running: tracker.sessions(&runs, now), finished: finished.clone() };
             if let Ok(mut g) = o.lock()
-                && (*g != now || changed)
+                && *g != activity
             {
-                *g = now;
+                *g = activity;
                 drop(g);
                 wake();
             }

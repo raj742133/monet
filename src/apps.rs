@@ -62,6 +62,9 @@ pub struct Config {
     /// Horizontal offset of the island from the screen centre, in points.
     #[serde(default)]
     pub island_x: f32,
+    /// The shade shows every quick-settings tile, not just the first row.
+    #[serde(default)]
+    pub qs_expanded: bool,
     /// Show what Claude Code is working on in the island.
     #[serde(default = "yes")]
     pub claude_activity: bool,
@@ -122,6 +125,7 @@ pub fn load_config() -> Config {
         icon_style: default_icons(),
         island_autohide: true,
         island_x: 0.0,
+        qs_expanded: false,
         claude_activity: true,
         autostart: None,
         welcomed: false,
