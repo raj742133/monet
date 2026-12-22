@@ -134,9 +134,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let radios = radios();
-    let vol = volume_control();
-    let mic = mic_control();
+    let mut radios = radios();
+    let mut vol = volume_control();
+    let mut mic = mic_control();
     let mut brightness = brightness::read();
     let mut airplane_restore: Vec<RadioKind> = Vec::new();
     let mut ticks = 0u32;
@@ -202,6 +202,15 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         ticks += 1;
+        // Headphones plugged in, a new default device, a Bluetooth stick, or
+        // a sign-in where Windows was still starting: follow all of them.
+        if ticks % 2 == 0 {
+            vol = volume_control();
+            mic = mic_control();
+        }
+        if ticks % 20 == 0 || (radios.is_empty() && ticks % 4 == 0) {
+            radios = self::radios();
+        }
         if ticks % 5 == 0 {
             brightness = brightness::read().or(brightness);
             // Display changes reset the gamma ramp: keep the tint applied.

@@ -65,6 +65,12 @@ pub struct Config {
     /// Show what Claude Code is working on in the island.
     #[serde(default = "yes")]
     pub claude_activity: bool,
+    /// Start with Windows. None: never chosen.
+    #[serde(default)]
+    pub autostart: Option<bool>,
+    /// The welcome tour has been shown.
+    #[serde(default)]
+    pub welcomed: bool,
 }
 
 fn yes() -> bool {
@@ -107,6 +113,8 @@ pub fn load_config() -> Config {
         island_autohide: true,
         island_x: 0.0,
         claude_activity: true,
+        autostart: None,
+        welcomed: false,
     })
 }
 
@@ -153,6 +161,13 @@ pub fn exe_of(pid: u32) -> Option<PathBuf> {
 }
 
 pub fn display_name(exe: &Path) -> String {
+    // "shell:AppsFolder\Publisher.App_hash!App" reads as "App".
+    if exe.to_string_lossy().starts_with("shell:")
+        && let Some(family) = package_family(exe)
+    {
+        let name = family.split('_').next().unwrap_or_default();
+        return name.rsplit('.').next().unwrap_or(name).to_owned();
+    }
     let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // "chrome" reads better as "Chrome".
     let mut c = stem.chars();
@@ -197,6 +212,67 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 }
 
+/// The package family of a Store app, from its install path or its
+/// `shell:AppsFolder` name. Install paths carry the version, so they change
+/// with every update; the family does not.
+pub fn package_family(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"shell:AppsFolder\") {
+        return rest.split_once('!').map(|(family, _)| family.to_owned());
+    }
+    let mut parts = text.split('\\');
+    parts.by_ref().find(|p| p.eq_ignore_ascii_case("WindowsApps"))?;
+    let full = parts.next()?;
+    let (name, hash) = (full.split('_').next()?, full.rsplit('_').next()?);
+    (!name.is_empty() && full.matches('_').count() >= 3).then(|| format!("{name}_{hash}"))
+}
+
+/// What to open for a dock entry: Store apps start through their app id
+/// (their program file may not be run directly, and moves on every update).
+fn launch_target(exe: &Path) -> PathBuf {
+    if exe.to_string_lossy().starts_with("shell:") {
+        return exe.to_path_buf();
+    }
+    package_family(exe).and_then(|f| app_id(&f)).map(|id| PathBuf::from(format!(r"shell:AppsFolder\{id}"))).unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// The first app id (`family!App`) of an installed package family.
+fn app_id(family: &str) -> Option<String> {
+    use windows::Management::Deployment::PackageManager;
+    let found = PackageManager::new().ok()?.FindPackagesByUserSecurityIdPackageFamilyName(&"".into(), &family.into()).ok()?;
+    for package in found {
+        for entry in package.GetAppListEntries().ok()? {
+            if let Ok(id) = entry.AppUserModelId() {
+                return Some(id.to_string_lossy());
+            }
+        }
+    }
+    None
+}
+
+/// Points pins of updated Store apps at the app itself, so they keep their
+/// icon and still open after an update. Returns whether anything changed.
+pub fn heal_pins(pins: &mut Vec<PathBuf>) -> bool {
+    let mut changed = false;
+    for pin in pins.iter_mut() {
+        if package_family(pin).is_some() {
+            let now = launch_target(pin);
+            if now != *pin {
+                *pin = now;
+                changed = true;
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let before = pins.len();
+    pins.retain(|p| seen.insert(entry_key(p)));
+    changed || pins.len() != before
+}
+
+fn entry_key(p: &Path) -> String {
+    package_family(p).unwrap_or_else(|| p.to_string_lossy().into_owned()).to_lowercase()
+}
+
 /// Dock entries: pins first (in order), then other running apps.
 pub fn entries(pins: &[PathBuf]) -> Vec<Entry> {
     let mut found: Vec<(isize, String, PathBuf)> = Vec::new();
@@ -204,7 +280,7 @@ pub fn entries(pins: &[PathBuf]) -> Vec<Entry> {
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM((&mut found as *mut _) as isize));
     }
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let key = entry_key;
     let mut out: Vec<Entry> = pins
         .iter()
         .map(|p| Entry { exe: p.clone(), name: display_name(p), pinned: true, windows: Vec::new() })
@@ -247,9 +323,17 @@ pub fn activate(entry: &Entry) {
                 let _ = SetForegroundWindow(h);
             }
         } else {
-            let file: Vec<u16> = entry.exe.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-            ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+launch(&entry.exe);
         }
+    }
+}
+
+/// Starts an app (another window of it when it is already running).
+pub fn launch(exe: &Path) {
+    let file: Vec<u16> = launch_target(exe).to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the string is null-terminated and outlives the call.
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -395,5 +479,22 @@ pub fn lnk_target(lnk: &Path) -> Option<PathBuf> {
         let n = target.iter().position(|&c| c == 0).unwrap_or(0);
         let path = PathBuf::from(String::from_utf16_lossy(&target[..n]));
         path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then_some(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_apps_keep_one_identity_across_updates() {
+        let old = Path::new(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8\app\claude.exe");
+        let new = Path::new(r"C:\Program Files\WindowsApps\Claude_1.9.0.0_x64__pzs8\app\claude.exe");
+        let id = Path::new(r"shell:AppsFolder\Claude_pzs8!Claude");
+        assert_eq!(package_family(old).as_deref(), Some("Claude_pzs8"));
+        assert_eq!(entry_key(old), entry_key(new));
+        assert_eq!(entry_key(old), entry_key(id));
+        assert_eq!(display_name(id), "Claude");
+        assert_eq!(package_family(Path::new(r"C:\Windows\explorer.exe")), None);
     }
 }

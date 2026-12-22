@@ -37,13 +37,14 @@ Source: "..\assets\monet.ico"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Monet"; Filename: "{app}\monet.exe"; IconFilename: "{app}\monet.ico"
 Name: "{autodesktop}\Monet"; Filename: "{app}\monet.exe"; IconFilename: "{app}\monet.ico"; Tasks: desktopicon
 
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Monet"; ValueData: """{app}\monet.exe"""; Flags: uninsdeletevalue; Tasks: startup
-
 [Run]
+; Monet writes its own start-up entry, and repairs it later if it goes missing.
+Filename: "{app}\monet.exe"; Parameters: "--autostart on"; Flags: runhidden; Tasks: startup
+Filename: "{app}\monet.exe"; Parameters: "--autostart off"; Flags: runhidden; Tasks: not startup
 Filename: "{app}\monet.exe"; Description: "Start Monet now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+Filename: "{app}\monet.exe"; Parameters: "--autostart off"; Flags: runhidden; RunOnceId: "Autostart"
 ; Monet hides the Windows taskbar: bring it back.
 Filename: "{app}\monet.exe"; Parameters: "--show-taskbar"; Flags: runhidden; RunOnceId: "ShowTaskbar"
 

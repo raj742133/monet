@@ -776,15 +776,20 @@ pub fn claude_row(ui: &mut egui::Ui, p: &Palette, r: Rect, u: &crate::claude::Us
     let y = r.top() + 8.0;
     ui.painter().text(Pos2::new(r.left() + 2.0, y), Align2::LEFT_CENTER, "\u{2733}", text(13.0), accent);
     ui.painter().text(Pos2::new(r.left() + 20.0, y), Align2::LEFT_CENTER, "Claude", medium(12.5), ink);
-    let (now, sub) = match u.block_left {
-        Some(left) => (
-            format!("{} this session", tokens(u.block_tokens)),
-            format!("resets in {}  \u{00B7}  today {}  \u{00B7}  week {}", if left >= 3600 { format!("{} h {:02} min", left / 3600, left % 3600 / 60) } else { format!("{} min", left / 60 + 1) }, tokens(u.today_tokens), tokens(u.week_tokens)),
-        ),
-        None => ("Idle".to_string(), format!("today {}  \u{00B7}  week {}", tokens(u.today_tokens), tokens(u.week_tokens))),
-    };
-    ui.painter().text(Pos2::new(r.left() + 76.0, y), Align2::LEFT_CENTER, now, text(12.0), ink);
-    ui.painter().text(Pos2::new(r.right(), y), Align2::RIGHT_CENTER, sub, text(11.0), sub_ink);
+    let now = if u.block_left.is_some() { format!("{} this session", tokens(u.block_tokens)) } else { "Idle".to_string() };
+    let left = ui.painter().text(Pos2::new(r.left() + 76.0, y), Align2::LEFT_CENTER, now, text(12.0), ink).right() + 12.0;
+    let resets = u.block_left.map(|left| if left >= 3600 { format!("resets in {} h {:02} min", left / 3600, left % 3600 / 60) } else { format!("resets in {} min", left / 60 + 1) });
+    let (today, week) = (format!("today {}", tokens(u.today_tokens)), format!("week {}", tokens(u.week_tokens)));
+    // As many of the figures as fit beside the first one.
+    let mut parts: Vec<String> = resets.into_iter().chain([week, today]).collect();
+    while !parts.is_empty() {
+        let g = ui.painter().layout_no_wrap(parts.join("  \u{00B7}  "), text(11.0), sub_ink);
+        if r.right() - g.size().x >= left {
+            ui.painter().galley(Pos2::new(r.right() - g.size().x, y - g.size().y / 2.0), g, sub_ink);
+            break;
+        }
+        parts.pop();
+    }
     let bar = Rect::from_min_size(Pos2::new(r.left(), r.top() + 20.0), Vec2::new(r.width(), 5.0));
     ui.painter().rect_filled(bar, CornerRadius::same(3), track);
     let share = spring(ui.ctx(), Id::new("claude-share"), u.block_share(), motion::DEFAULT).clamp(0.0, 1.0);

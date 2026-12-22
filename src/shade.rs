@@ -160,13 +160,41 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
         ui.painter().text(c, Align2::CENTER_CENTER, t.glyph, icon(18.0), mix(p.on_surface, p.on_primary, onf));
         let x = shown.left() + 62.0;
         if let Some(sub) = &t.sub {
-            ui.painter().text(Pos2::new(x, shown.center().y - 9.0), Align2::LEFT_CENTER, t.label, medium(14.0), ink);
-            ui.painter().text(Pos2::new(x, shown.center().y + 10.0), Align2::LEFT_CENTER, sub, text(12.0), ink.gamma_multiply(0.75));
+            let w = shown.right() - x - 30.0;
+            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y - 9.0), t.label, medium(14.0), ink, w);
+            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y + 10.0), sub, text(12.0), ink.gamma_multiply(0.75), w);
+            ui.painter().text(Pos2::new(shown.right() - 18.0 + 2.0 * hover, shown.center().y), Align2::CENTER_CENTER, "\u{E76C}", icon(11.0), ink.gamma_multiply(0.7));
         } else {
             ui.painter().text(Pos2::new(x, shown.center().y), Align2::LEFT_CENTER, t.label, medium(14.0), ink);
         }
     } else {
-        ui.painter().text(shown.center(), Align2::CENTER_CENTER, t.glyph, icon(20.0), ink);
+        // The name sits under the icon: nobody should have to guess a glyph.
+        let short = match t.id {
+            "plane" => "Airplane",
+            "dnd" => "Silent",
+            "dark" => "Dark",
+            "eye" => "Eye comfort",
+            "mic" => if on { "Mic on" } else { "Mic off" },
+            "power" => match t.sub.as_deref().unwrap_or("Power") {
+                "Best efficiency" => "Efficiency",
+                "Best performance" => "Performance",
+                s => s,
+            },
+            "shot" => "Screenshot",
+            "hotspot" => "Hotspot",
+            "awake" => "Keep awake",
+            "pick" => "Pick colour",
+            "ocr" => "Copy text",
+            "snip" => "Clipboard",
+            _ => t.label,
+        };
+        ui.painter().text(shown.center() - Vec2::new(0.0, 9.0), Align2::CENTER_CENTER, t.glyph, icon(18.0), ink);
+        let g = ui.painter().layout_no_wrap(short.to_owned(), medium(10.5), ink);
+        if g.size().x <= shown.width() - 12.0 {
+            ui.painter().galley(shown.center() + Vec2::new(-g.size().x / 2.0, 8.0), g, ink);
+        } else {
+            crate::sheets::line(ui.painter(), Pos2::new(shown.left() + 6.0, shown.center().y + 15.0), short, medium(10.5), ink, shown.width() - 12.0);
+        }
     }
     if !t.wide {
         return resp.on_hover_text(match &t.sub {
@@ -177,11 +205,35 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
     resp
 }
 
+/// The volume slider; with `more`, a button beside it opens the sound panel.
+pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bool) -> bool {
+    let level = if st.muted { 0.0 } else { st.volume };
+    let glyph = if st.muted || level == 0.0 { "\u{E74F}" } else if level < 0.34 { "\u{E992}" } else if level < 0.67 { "\u{E994}" } else { "\u{E995}" };
+    let label = if st.muted { "Muted".to_owned() } else { format!("{}%", (st.volume * 100.0).round() as i32) };
+    let mut open = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let w = ui.available_width() - if more { 66.0 } else { 0.0 };
+        let (v, mute) = ui.allocate_ui(Vec2::new(w, 56.0), |ui| slider(ui, p, Id::new(("sl-vol", more)), level, glyph, &label)).inner;
+        if let Some(v) = v {
+            sys.send(S::Volume(v));
+        }
+        if mute {
+            sys.send(S::ToggleMute);
+        }
+        if more {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(66.0, 56.0), Sense::hover());
+            open = icon_button(ui, Pos2::new(r.right() - 28.0, r.center().y), 56.0, "\u{E9E9}", p.container_highest, p.on_surface, Id::new("sound-open")).clicked();
+        }
+    });
+    open
+}
+
 /// Brightness and volume sliders, then the tile grid (Android 16 layout:
 /// two wide tiles, then icon-only tiles four to a row).
 /// Returns a Monet action ("monet:awake", "monet:pick", "monet:text",
 /// "monet:mixer") when one of those tiles is clicked.
-pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool) -> Option<&'static str> {
+pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate::net::Net, awake: bool) -> Option<&'static str> {
     let mut action = None;
     let st = sys.state.lock().map(|s| *s).unwrap_or_default();
     let gap = 10.0;
@@ -192,15 +244,8 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool)
         }
         ui.add_space(gap);
     }
-    let level = if st.muted { 0.0 } else { st.volume };
-    let vol_glyph = if st.muted || level == 0.0 { "\u{E74F}" } else if level < 0.34 { "\u{E992}" } else if level < 0.67 { "\u{E994}" } else { "\u{E995}" };
-    let vol_label = if st.muted { "Muted".to_owned() } else { format!("{}%", (st.volume * 100.0).round() as i32) };
-    let (v, mute) = slider(ui, p, Id::new("sl-vol"), level, vol_glyph, &vol_label);
-    if let Some(v) = v {
-        sys.send(S::Volume(v));
-    }
-    if mute {
-        sys.send(S::ToggleMute);
+    if volume(ui, p, sys, &st, true) {
+        action = Some("monet:sound");
     }
     ui.add_space(gap + 4.0);
 
@@ -209,10 +254,28 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool)
         Some(false) => Some("Off".to_owned()),
         None => Some("Unavailable".to_owned()),
     };
+    // The tiles say what you're connected to, as Android's do.
+    let wifi_sub = net.wifi.lock().ok().and_then(|w| {
+        if let Some(j) = &w.joining {
+            return Some(format!("Joining {j}"));
+        }
+        if w.wired {
+            return Some("Ethernet".to_owned());
+        }
+        (st.wifi == Some(true)).then(|| w.networks.iter().find(|n| n.connected).map(|n| n.ssid.clone()).or(w.online.clone()).unwrap_or_else(|| "Not connected".to_owned()))
+    }).or_else(|| on_off(st.wifi));
+    let bt_sub = net.devices.lock().ok().filter(|_| st.bluetooth == Some(true)).and_then(|d| {
+        let on: Vec<_> = d.bluetooth.iter().filter(|b| b.connected).collect();
+        match on.as_slice() {
+            [] => None,
+            [one] => Some(one.battery.map_or_else(|| one.name.clone(), |b| format!("{b}%  ·  {}", one.name))),
+            many => Some(format!("{} devices", many.len())),
+        }
+    }).or_else(|| on_off(st.bluetooth));
     let modes = ["Best efficiency", "Balanced", "Best performance"];
     let tiles: Vec<(Tile, Option<S>, Option<&str>)> = vec![
-        (Tile { id: "wifi", glyph: "\u{E701}", label: "Internet", sub: on_off(st.wifi), on: st.wifi, wide: true }, Some(S::ToggleWifi), None),
-        (Tile { id: "bt", glyph: "\u{E702}", label: "Bluetooth", sub: on_off(st.bluetooth), on: st.bluetooth, wide: true }, Some(S::ToggleBluetooth), None),
+        (Tile { id: "wifi", glyph: "\u{E701}", label: "Internet", sub: wifi_sub, on: st.wifi, wide: true }, Some(S::ToggleWifi), None),
+        (Tile { id: "bt", glyph: "\u{E702}", label: "Bluetooth", sub: bt_sub, on: st.bluetooth, wide: true }, Some(S::ToggleBluetooth), None),
         (Tile { id: "plane", glyph: "\u{E709}", label: "Airplane mode", sub: None, on: Some(st.airplane), wide: false }, Some(S::ToggleAirplane), None),
         (Tile { id: "dnd", glyph: "\u{E7ED}", label: "Do not disturb", sub: None, on: Some(st.dnd), wide: false }, Some(S::ToggleDnd), None),
         (Tile { id: "dark", glyph: "\u{E793}", label: "Dark theme", sub: None, on: Some(st.dark), wide: false }, Some(S::ToggleDark), None),
@@ -232,7 +295,7 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool)
         (Tile { id: "awake", glyph: "\u{E7F4}", label: "Keep awake", sub: Some(if awake { "Screen stays on".into() } else { "Off".into() }), on: Some(awake), wide: false }, None, Some("monet:awake")),
         (Tile { id: "pick", glyph: "\u{E790}", label: "Colour picker", sub: None, on: Some(false), wide: false }, None, Some("monet:pick")),
         (Tile { id: "ocr", glyph: "\u{E8E9}", label: "Copy text from screen", sub: None, on: Some(false), wide: false }, None, Some("monet:text")),
-        (Tile { id: "mixer", glyph: "\u{E9E9}", label: "Volume mixer", sub: None, on: Some(false), wide: false }, None, Some("monet:mixer")),
+        (Tile { id: "snip", glyph: "\u{E8C8}", label: "Clipboard history", sub: None, on: Some(false), wide: false }, None, Some("monet:clipboard")),
     ];
     let width = ui.available_width();
     let cols = 4.0;
@@ -249,7 +312,24 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool)
         }
         let rect = Rect::from_min_size(origin + Vec2::new(col * (cell + gap), row * (h + gap)), Vec2::new(cell * span + gap * (span - 1.0), h));
         let resp = tile(ui, p, rect, t);
-        if resp.clicked() && t.on.is_some() {
+        if t.wide {
+            // The round icon switches it on and off; the rest opens the list.
+            let (sheet, action_id) = if t.id == "wifi" { (crate::sheets::Sheet::Wifi, "monet:wifi") } else { (crate::sheets::Sheet::Bluetooth, "monet:bluetooth") };
+            let on_icon = resp.interact_pointer_pos().or(resp.hover_pos()).is_some_and(|pos| pos.x < rect.left() + 56.0);
+            if resp.clicked() {
+                if on_icon && t.on.is_some() {
+                    if let Some(cmd) = cmd {
+                        sys.send(*cmd);
+                    }
+                } else {
+                    action = Some(action_id);
+                }
+            } else if on_icon {
+                resp.on_hover_text(if t.on == Some(true) { "Turn off" } else { "Turn on" });
+            } else if t.on == Some(true) {
+                resp.on_hover_ui(|ui| crate::sheets::peek(ui, p, sheet, net));
+            }
+        } else if resp.clicked() && t.on.is_some() {
             if let Some(cmd) = cmd {
                 sys.send(*cmd);
             }
@@ -268,23 +348,14 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, awake: bool)
     action
 }
 
-/// The volume mixer sheet: one slider per app. Returns (app, new volume),
-/// (app, mute toggle) and whether to go back.
-pub fn mixer_sheet(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], icons: &[Option<TextureHandle>]) -> (Option<(usize, f32)>, Option<usize>, bool) {
+/// One slider per app. Returns (app, new volume) and (app, mute toggle).
+pub fn mixer_list(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], icons: &[Option<TextureHandle>]) -> (Option<(usize, f32)>, Option<usize>) {
     let width = ui.available_width();
-    let (head, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
-    ui.painter().text(head.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "Volume mixer", bold(24.0), p.on_surface);
-    let back = icon_button(ui, Pos2::new(head.right() - 22.0, head.center().y), 40.0, "\u{E711}", p.container_highest, p.on_surface, Id::new("mx-close")).clicked();
-    ui.add_space(6.0);
     let (mut set, mut mute) = (None, None);
     if apps.is_empty() {
-        let (e, _) = ui.allocate_exact_size(Vec2::new(width, 120.0), Sense::hover());
-        ui.painter().text(e.center() - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "\u{E995}", icon(28.0), p.on_variant.gamma_multiply(0.6));
-        ui.painter().text(e.center() + Vec2::new(0.0, 22.0), Align2::CENTER_CENTER, "No apps are using sound", text(14.0), p.on_variant);
+        let (e, _) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+        ui.painter().text(e.left_center() + Vec2::new(6.0, 0.0), Align2::LEFT_CENTER, "No apps are using sound", text(13.0), p.on_variant);
     }
-    // Many apps scroll instead of running off the panel.
-    egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-    let width = ui.available_width() - 12.0;
     for (i, a) in apps.iter().enumerate() {
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
         let ic = Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(20.0));
@@ -312,8 +383,7 @@ pub fn mixer_sheet(ui: &mut egui::Ui, p: &Palette, apps: &[crate::mixer::App], i
         }
         ui.add_space(8.0);
     }
-    });
-    (set, mute, back)
+    (set, mute)
 }
 
 fn time(s: f32) -> String {

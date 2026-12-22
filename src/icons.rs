@@ -7,11 +7,11 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 
-use eframe::egui::{self, ColorImage, TextureHandle};
+use eframe::egui::{self, TextureHandle};
 
 pub struct Icons {
     tx: mpsc::Sender<PathBuf>,
-    done: Arc<Mutex<Vec<(PathBuf, Option<ColorImage>)>>>,
+    done: Arc<Mutex<Vec<(PathBuf, Option<TextureHandle>)>>>,
     pending: HashSet<PathBuf>,
     loaded: HashMap<PathBuf, Option<TextureHandle>>,
 }
@@ -19,7 +19,7 @@ pub struct Icons {
 impl Icons {
     pub fn start(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel::<PathBuf>();
-        let done: Arc<Mutex<Vec<(PathBuf, Option<ColorImage>)>>> = Arc::default();
+        let done: Arc<Mutex<Vec<(PathBuf, Option<TextureHandle>)>>> = Arc::default();
         let out = done.clone();
         std::thread::spawn(move || {
             // SAFETY: COM for the shell-link calls, on this thread only.
@@ -29,8 +29,11 @@ impl Icons {
             for path in rx {
                 let is_lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
                 let img = if path.to_string_lossy().starts_with("shell:") { crate::apps::shell_icon(&path) } else if is_lnk { crate::apps::lnk_icon(&path).or_else(|| crate::apps::icon(&path)) } else { crate::apps::icon(&path) };
+                // Masks and tints are worked out here too, so a batch of new
+                // icons never holds up a frame.
+                let tex = img.map(|i| crate::iconstyle::load(&ctx, &path.to_string_lossy(), i));
                 if let Ok(mut d) = out.lock() {
-                    d.push((path, img));
+                    d.push((path, tex));
                 }
                 ctx.request_repaint();
             }
@@ -46,8 +49,8 @@ impl Icons {
     }
 
     /// The icon if it is ready; otherwise starts loading it and returns None.
-    pub fn get(&mut self, ctx: &egui::Context, path: &std::path::Path) -> Option<TextureHandle> {
-        self.collect(ctx);
+    pub fn get(&mut self, path: &std::path::Path) -> Option<TextureHandle> {
+        self.collect();
         if let Some(t) = self.loaded.get(path) {
             return t.clone();
         }
@@ -60,11 +63,11 @@ impl Icons {
         self.loaded.contains_key(path)
     }
 
-    fn collect(&mut self, ctx: &egui::Context) {
+    /// Takes in the icons that finished loading.
+    pub fn collect(&mut self) {
         let batch = self.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        for (path, img) in batch {
+        for (path, tex) in batch {
             self.pending.remove(&path);
-            let tex = img.map(|i| crate::iconstyle::load(ctx, &path.to_string_lossy(), i));
             self.loaded.insert(path, tex);
         }
     }

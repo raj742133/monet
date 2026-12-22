@@ -78,6 +78,46 @@ fn taskbar_windows() -> Vec<windows::Win32::Foundation::HWND> {
     out
 }
 
+/// Set when somebody starts Monet while it is already running.
+static KNOCK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// False when another Monet is running (it has been told to show itself).
+pub fn first_instance() -> bool {
+    use windows::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::{CreateEventW, SetEvent},
+    };
+    // SAFETY: a named auto-reset event, kept open for the life of the process.
+    unsafe {
+        let Ok(e) = CreateEventW(None, false, false, w!(r"Local\MonetShell")) else { return true };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = SetEvent(e);
+            return false;
+        }
+        KNOCK.store(e.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
+/// Someone started Monet a second time since the last call.
+pub fn knocked() -> bool {
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::WaitForSingleObject,
+    };
+    let e = KNOCK.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: our own event handle; a zero timeout never blocks.
+    e != 0 && unsafe { WaitForSingleObject(HANDLE(e as *mut _), 0) } == WAIT_OBJECT_0
+}
+
+/// Waits until the taskbar exists, so its real settings can be read.
+pub fn wait_for_explorer(limit: std::time::Duration) {
+    let t = std::time::Instant::now();
+    while taskbar_windows().is_empty() && t.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn taskbar_state_file() -> Option<std::path::PathBuf> {
     Some(std::path::Path::new(&std::env::var_os("APPDATA")?).join("Monet").join("taskbar-autohide-was"))
 }
@@ -152,7 +192,9 @@ pub fn cursor() -> (f32, f32) {
 
 /// Whether the foreground window (not Monet's, not the desktop) covers the
 /// given physical-pixel rectangle, or fills the screen.
-pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> bool {
+/// None while focus is in between windows, or on one of our own: the caller
+/// keeps its last answer then.
+pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> Option<bool> {
     use windows::Win32::{
         Foundation::RECT,
         UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic},
@@ -160,25 +202,28 @@ pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> bool {
     // SAFETY: plain queries on the foreground handle.
     unsafe {
         let h = GetForegroundWindow();
-        if h.is_invalid() || IsIconic(h).as_bool() {
-            return false;
+        if h.is_invalid() {
+            return None;
+        }
+        if IsIconic(h).as_bool() {
+            return Some(false);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         if pid == std::process::id() {
-            return false;
+            return None;
         }
         let mut class = [0u16; 64];
         let n = GetClassNameW(h, &mut class) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
         if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            return false;
+            return Some(false);
         }
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_err() {
-            return false;
+            return Some(false);
         }
-        (r.left as f32) < right && (r.right as f32) > left && (r.top as f32) < bottom && (r.bottom as f32) > top
+        Some((r.left as f32) < right && (r.right as f32) > left && (r.top as f32) < bottom && (r.bottom as f32) > top)
     }
 }
 

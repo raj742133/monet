@@ -86,6 +86,9 @@ pub struct App {
     dock_visible: bool,
     dock_hover: bool,
     dock_linger: Instant,
+    /// Whether the app in front reaches under the dock.
+    dock_covered: bool,
+    dock_clear_since: Option<Instant>,
     /// Live window previews over the dock: the app's exe and the icon's x (points).
     preview: Option<(PathBuf, f32)>,
     /// The icon the pointer rests on, and since when.
@@ -114,7 +117,10 @@ pub struct App {
     grab_pending: Option<(Grab, Instant)>,
     grab: Option<Overlay>,
     ocr_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    mixer_open: bool,
+    net: crate::net::Net,
+    sheet: crate::sheets::Ui,
+    /// Which page of the shade shows, to animate changes between them.
+    shade_page: u8,
     mix_apps: Vec<crate::mixer::App>,
     mix_read: Instant,
     dock_passthrough: bool,
@@ -234,7 +240,13 @@ impl App {
         theme::install_fonts(&ctx);
         theme::apply(&ctx, if dark { &base.1 } else { &base.0 }, dark);
         Self {
-            pins: apps::load_config().pins,
+            pins: {
+                let mut c = apps::load_config();
+                if apps::heal_pins(&mut c.pins) {
+                    apps::save_config(&c);
+                }
+                c.pins
+            },
             entries: Vec::new(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             icons: HashMap::new(),
@@ -250,6 +262,7 @@ impl App {
             claude_note: None,
             claude_seen: 0,
             system: crate::system::System::start(wake.clone()),
+            net: crate::net::Net::start(wake.clone()),
             live: crate::live::Live::start(wake.clone()),
             notes: Notifications::start(wake),
             panel_open: std::env::var_os("MONET_PANEL").is_some(),
@@ -281,6 +294,8 @@ impl App {
             dock_visible: true,
             dock_hover: false,
             dock_linger: Instant::now(),
+            dock_covered: false,
+            dock_clear_since: None,
             preview: None,
             preview_rest: None,
             preview_seen: Instant::now(),
@@ -295,7 +310,8 @@ impl App {
             grab_pending: None,
             grab: None,
             ocr_rx: None,
-            mixer_open: false,
+            sheet: Default::default(),
+            shade_page: 0,
             mix_apps: Vec::new(),
             mix_read: Instant::now(),
             dl_polled: Instant::now(),
@@ -331,7 +347,7 @@ impl App {
     fn icon(&mut self, ctx: &egui::Context, exe: &PathBuf) -> Option<TextureHandle> {
         self.icons
             .entry(exe.clone())
-            .or_insert_with(|| apps::icon(exe).map(|img| crate::iconstyle::load(ctx, &exe.to_string_lossy(), img)))
+            .or_insert_with(|| if exe.to_string_lossy().starts_with("shell:") { apps::shell_icon(exe) } else { apps::icon(exe) }.map(|img| crate::iconstyle::load(ctx, &exe.to_string_lossy(), img)))
             .clone()
     }
 }
@@ -417,6 +433,9 @@ impl eframe::App for App {
         // Poll the cursor for the dock's edge reveal and the hot corner.
         ctx.request_repaint_after(Duration::from_millis(60));
 
+        if shell::knocked() {
+            self.settings_win = Some(self.settings_win.unwrap_or(0));
+        }
         if self.last_raise.elapsed() > Duration::from_secs(1) {
             shell::raise_all();
             if self.hide_taskbar {
@@ -484,13 +503,20 @@ impl eframe::App for App {
         self.previews(ctx);
         self.stack(ctx);
         self.grab_screen(ctx);
-        if self.launcher.open {
-            self.launcher(ctx);
+        let up = self.launcher.open && on_screen(ctx, "monet-launcher");
+        // In on the expressive spring, out on a short fade.
+        let enter = Id::new("launcher-enter");
+        let shown = if self.launcher.open { crate::motion::spring(ctx, enter, if up { 1.0 } else { 0.0 }, crate::motion::DEFAULT) } else { crate::motion::spring(ctx, enter, 0.0, crate::motion::EFFECTS) };
+        if self.launcher.open || shown > 0.02 {
+            self.launcher(ctx, shown);
+        }
+        if let Some(l) = self.icon_loader.as_mut() {
+            l.collect();
         }
         if self.settings_win.is_some() {
             self.settings_window(ctx);
         }
-        let shade = ctx.animate_value_with_time(Id::new("shade_t"), if self.panel_open { 1.0 } else { 0.0 }, 0.24);
+        let shade = ctx.animate_value_with_time(Id::new("shade_t"), if self.panel_open && on_screen(ctx, "monet-panel") { 1.0 } else { 0.0 }, 0.26);
         if self.panel_open || shade > 0.01 {
             self.panel(ctx, shade);
         }
@@ -552,11 +578,26 @@ fn debug_log(line: &str) {
 /// moment before the first frame lands.
 fn show_when_ready(ctx: &egui::Context) {
     let n = ctx.cumulative_pass_nr();
+    let root = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    // Worked out before the closure: asking the context for anything while its
+    // data is borrowed locks the shell up for good.
+    let id = Id::new(("shown", ctx.viewport_id()));
+    ctx.data_mut(|d| d.insert_temp(id, (root, n > 3)));
     if n < 3 {
         ctx.request_repaint();
     } else if n == 3 {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        // One more pass, so whatever waits for the window starts moving.
+        ctx.request_repaint();
     }
+}
+
+/// Whether a transient window is on screen yet. Entrances wait for this:
+/// making the window takes longer than the animation, which would be over
+/// before anyone saw it.
+fn on_screen(ctx: &egui::Context, window: &str) -> bool {
+    let root = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+    ctx.data(|d| d.get_temp::<(u64, bool)>(Id::new(("shown", ViewportId::from_hash_of(window))))).is_some_and(|(at, shown)| shown && at + 2 >= root)
 }
 
 fn place(ctx: &egui::Context, key: &str, pos: Pos2, size: Option<Vec2>) {
@@ -608,10 +649,25 @@ impl App {
         let band = if hovering { ICON * MAGNIFY + 30.0 } else { 0.0 };
         let over = shown > 0.6 && cx >= left && cx <= right && cy >= top - band && cy <= sh;
         let at_edge = cy >= sh - 2.0 && cx >= left - 60.0 && cx <= right + 60.0;
-        let covered = shell::foreground_covers(left * ppp, top * ppp, right * ppp, bottom * ppp);
+        // Closing the shade or the launcher leaves focus nowhere for a moment;
+        // the dock must not pop up in that gap, so "clear" has to last.
+        match shell::foreground_covers(left * ppp, top * ppp, right * ppp, bottom * ppp) {
+            Some(true) => {
+                self.dock_covered = true;
+                self.dock_clear_since = None;
+            }
+            Some(false) => {
+                if self.dock_clear_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300) {
+                    self.dock_covered = false;
+                }
+            }
+            None => self.dock_clear_since = None,
+        }
+        let covered = self.dock_covered;
         let popup = egui::Popup::is_any_open(ctx);
-        let busy = over || at_edge || popup || self.launcher.open || self.preview.is_some() || self.stack_open.is_some();
-        if busy {
+        let hands_on = over || at_edge || popup || self.preview.is_some() || self.stack_open.is_some();
+        let busy = hands_on || self.launcher.open;
+        if hands_on {
             self.dock_linger = Instant::now();
         }
         let linger = self.dock_linger.elapsed() < Duration::from_millis(700);
@@ -740,7 +796,7 @@ impl App {
                         stack_toggle = true;
                         self.stack_x = (sw - width) / 2.0 + rect.center().x;
                     }
-                    tooltip(ui, &p, rect, resp.hovered() && !on, "Downloads");
+                    tooltip(ui, &p, resp.id, rect, resp.hovered() && !on, "Downloads");
                     continue;
                 }
                 let size = ICON * scale * fit;
@@ -766,7 +822,7 @@ impl App {
                     if resp.clicked() {
                         if is_bell { bell = true } else { drawer = true }
                     }
-                    tooltip(ui, &p, rect, resp.hovered(), if is_bell { "Notifications  Win+N" } else { "Apps  Win" });
+                    tooltip(ui, &p, resp.id, rect, resp.hovered(), if is_bell { "Notifications  Win+N" } else { "Apps  Win" });
                     continue;
                 }
                 let e = i - 1;
@@ -818,7 +874,7 @@ impl App {
                         });
                     }
                     if ui.button("New window").clicked() {
-                        shell::open(&entry.exe.to_string_lossy());
+                        apps::launch(&entry.exe);
                         ui.close();
                     }
                     if ui.button(if entry.pinned { "Unpin from dock" } else { "Pin to dock" }).clicked() {
@@ -846,7 +902,7 @@ impl App {
                     self.preview_seen = Instant::now();
                 }
                 let label = if entry.windows.len() > 1 { format!("{}  ·  {} windows", entry.name, entry.windows.len()) } else { entry.name.clone() };
-                tooltip(ui, &p, rect, resp.hovered() && !previewing && self.preview.is_none(), &label);
+                tooltip(ui, &p, resp.id, rect, resp.hovered() && !previewing && self.preview.is_none(), &label);
             }
         }
         if stack_toggle {
@@ -912,7 +968,7 @@ impl App {
             self.power_open = false;
             self.power_armed = None;
             self.settings_open = false;
-            self.mixer_open = false;
+            self.sheet = Default::default();
         } else {
             self.panel_closed_at = Instant::now();
         }
@@ -1291,7 +1347,7 @@ impl App {
                         Tab::Timer => isl::timer(ui, &p, content, &mut island.timer),
                         Tab::System => isl::system(ui, &p, content, &stats, sys.battery.map(|b| (b, sys.charging)), &claude),
                         Tab::Tray => {
-                            let mut get = |c: &egui::Context, path: &PathBuf| icon_loader.as_mut().and_then(|l| l.get(c, path));
+                            let mut get = |_: &egui::Context, path: &PathBuf| icon_loader.as_mut().and_then(|l| l.get(path));
                             (open_file, remove_file, clear_tray) = isl::tray(ui, &p, content, &island.tray, &mut get, dragging);
                         }
                     }
@@ -1857,7 +1913,7 @@ impl App {
         let mut open: Option<PathBuf> = None;
         let mut reveal: Option<PathBuf> = None;
         let mut open_folder = false;
-        let enter = crate::motion::spring(ctx, Id::new("stack-enter"), 1.0, crate::motion::DEFAULT);
+        let enter = crate::motion::spring(ctx, Id::new("stack-enter"), if on_screen(ctx, "monet-downloads") { 1.0 } else { 0.0 }, crate::motion::DEFAULT);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-downloads"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet downloads");
@@ -2001,7 +2057,7 @@ impl App {
         let icon = self.icon(ctx, &exe);
         let mut items: Vec<(isize, [i32; 4], u8)> = Vec::new();
         let sizes: Vec<Option<(f32, f32)>> = entry.windows.iter().map(|win| self.thumbs.source_size(win.hwnd)).collect();
-        let enter = crate::motion::spring(ctx, Id::new(("preview-enter", exe.to_string_lossy().to_string())), 1.0, crate::motion::FAST);
+        let enter = crate::motion::spring(ctx, Id::new(("preview-enter", exe.to_string_lossy().to_string())), if on_screen(ctx, "monet-previews") { 1.0 } else { 0.0 }, crate::motion::FAST);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-previews"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet previews");
@@ -2070,7 +2126,8 @@ impl App {
         }
     }
 
-    fn launcher(&mut self, ctx: &egui::Context) {
+    fn launcher(&mut self, ctx: &egui::Context, enter: f32) {
+        let open = self.launcher.open;
         let p = self.pal();
         let (sw, sh) = screen(ctx);
         let (w, h) = (860.0, 640.0);
@@ -2083,8 +2140,6 @@ impl App {
         let mut close = false;
         let mut power = false;
         let mut open_style = false;
-        // Entrance: rise and grow on the expressive spring.
-        let enter = crate::motion::spring(ctx, Id::new("launcher-enter"), 1.0, crate::motion::DEFAULT);
         // Fixed window; the card rises inside it.
         let y = (sh - h) / 2.0 - 40.0;
         let rise = ((1.0 - enter) * 40.0).round();
@@ -2126,7 +2181,7 @@ impl App {
             let focused = ctx.input(|i| i.viewport().focused == Some(true));
             if focused {
                 was_focused = true;
-            } else if opened_at.elapsed() < Duration::from_millis(1500) {
+            } else if open && opened_at.elapsed() < Duration::from_millis(1500) {
                 shell::force_foreground("Monet launcher");
             } else if was_focused && !egui::Popup::is_any_open(&ctx) {
                 close = true;
@@ -2227,6 +2282,12 @@ impl App {
                 }
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
+                // On the way out it only fades, and takes no more clicks.
+                ui.set_opacity((enter * 1.4).clamp(0.0, 1.0));
+                if !open {
+                    ui.disable();
+                    ui.set_opacity(enter.clamp(0.0, 1.0));
+                }
                 let r = ui.max_rect().shrink(8.0).translate(Vec2::new(0.0, rise));
                 for k in 1..=3 {
                     ui.painter().rect_filled(r.expand(k as f32 * 2.0), CornerRadius::same(40 + k * 2), Color32::from_black_alpha(14));
@@ -2356,13 +2417,15 @@ impl App {
                             }
                             let size = 52.0 * (1.0 + 0.08 * sel - 0.1 * press);
                             let irect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 40.0), Vec2::splat(size));
-                            match icon_loader.as_mut().and_then(|l| l.get(&ctx, &item.path)) {
+                            match icon_loader.as_mut().and_then(|l| l.get(&item.path)) {
                                 Some(t) => {
                                     crate::iconstyle::paint(ui.painter(), irect, &t, &p);
                                 }
                                 None => {
                                     ui.painter().rect_filled(irect, CornerRadius::same(16), p.container_high);
-                                    let letter = item.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('•').to_uppercase().to_string();
+                                    // A letter only for apps that truly have no icon, not while it loads.
+                                    let done = icon_loader.as_ref().is_some_and(|l| l.ready(&item.path));
+                                    let letter = if done { item.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('•').to_uppercase().to_string() } else { String::new() };
                                     ui.painter().text(irect.center(), Align2::CENTER_CENTER, letter, crate::shade::medium(20.0), p.on_variant);
                                 }
                             }
@@ -2526,10 +2589,11 @@ impl App {
             // Windows' own Installed apps list does the uninstalling.
             shell::open("ms-settings:appsfeatures");
         }
-        if let Some(exe) = pin.and_then(|lnk| apps::lnk_target(&lnk))
+        if let Some(exe) = pin.and_then(|p| if p.to_string_lossy().starts_with("shell:") { Some(p) } else { apps::lnk_target(&p) })
             && !self.pins.contains(&exe)
         {
             self.pins.push(exe);
+            apps::heal_pins(&mut self.pins);
             self.save_pins();
         }
         if open_style {
@@ -2549,10 +2613,9 @@ impl App {
             }
             self.power_open = true;
         }
-        if close {
+        if close && open {
             debug_log(&format!("launcher closed (was_focused={was_focused})"));
             self.launcher.open = false;
-            crate::motion::snap(ctx, Id::new("launcher-enter"), 0.0);
         }
     }
 
@@ -2584,6 +2647,7 @@ impl App {
             .with_position([x, 12.0]);
         let opened_at = self.panel_opened_at;
         let panel_open = self.panel_open;
+        self.net.set_active(panel_open);
         let mut panel_focused = self.panel_focused;
         // App icons for the notification groups, looked up in the Start menu.
         let mut groups: Vec<(String, Vec<crate::notifications::Item>)> = Vec::new();
@@ -2604,7 +2668,11 @@ impl App {
         let mut settings_out: Option<crate::shade::SettingsOut> = None;
         let mut power_armed = self.power_armed;
         let mut power_run: Option<shell::Power> = None;
-        let mut mixer_open = self.mixer_open;
+        let sheet_open = self.sheet.open;
+        let mixer_open = sheet_open == Some(crate::sheets::Sheet::Sound);
+        let mut sheet = std::mem::take(&mut self.sheet);
+        let mut sheet_out = crate::sheets::Out::default();
+        let mut page = self.shade_page;
         if mixer_open && self.mix_read.elapsed() > Duration::from_millis(1500) && !ctx.input(|i| i.pointer.any_down()) {
             self.mix_apps = crate::mixer::apps();
             self.mix_read = Instant::now();
@@ -2621,7 +2689,10 @@ impl App {
             show_when_ready(vui.ctx());
             let ctx = &ctx;
             place(ctx, "shade", Pos2::new(x, 12.0), Some(Vec2::new(w + 8.0, h)));
-            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && sheet.open.is_some() {
+                // Escape goes back a page first.
+                sheet = Default::default();
+            } else if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
             // Click elsewhere closes it, as Android's shade does.
@@ -2655,6 +2726,17 @@ impl App {
                         power_armed = None;
                     }
                     ui.add_space(16.0);
+                    // A new page slides in from the side while it fades up.
+                    let now_page = if settings_open { 1 } else if power_open { 2 } else { sheet.open.map_or(0, |s| 3 + s as u8) };
+                    let enter = Id::new("shade-page");
+                    if now_page != page {
+                        crate::motion::snap(ctx, enter, if now_page == 0 { -1.0 } else { 1.0 });
+                        page = now_page;
+                    }
+                    let e = crate::motion::spring(ctx, enter, 0.0, crate::motion::DEFAULT);
+                    ui.set_opacity(1.0 - e.abs().min(1.0));
+                    let area = ui.available_rect_before_wrap().translate(Vec2::new((e * 36.0).round(), 0.0));
+                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
                     if settings_open {
                         let o = crate::shade::settings_sheet(ui, &p, &mut look, &autohide, wall);
                         settings_out = Some(o);
@@ -2670,16 +2752,18 @@ impl App {
                         }
                         return;
                     }
-                    if mixer_open {
-                        let (set, mute, back) = crate::shade::mixer_sheet(ui, &p, &self.mix_apps, &mix_icons);
-                        mix_set = set;
-                        mix_mute = mute;
-                        if back {
-                            mixer_open = false;
-                        }
+                    if let Some(which) = sheet.open {
+                        use crate::sheets::{self, Sheet};
+                        sheet_out = match which {
+                            Sheet::Wifi => sheets::wifi(ui, &p, &mut sheet, &self.net, &self.system, &st),
+                            Sheet::Bluetooth => sheets::bluetooth(ui, &p, &self.net, &self.system, &st),
+                            Sheet::Sound => sheets::sound(ui, &p, &self.net, &self.system, &st, &self.mix_apps, &mix_icons),
+                        };
+                        mix_set = sheet_out.mix_set;
+                        mix_mute = sheet_out.mix_mute;
                         return;
                     }
-                    shade_action = crate::shade::quick_settings(ui, &p, &self.system, awake);
+                    shade_action = crate::shade::quick_settings(ui, &p, &self.system, &self.net, awake);
                     if now.active {
                         ui.add_space(12.0);
                         crate::shade::media_player(ui, &tint, &now, cover.as_ref(), &mut send);
@@ -2742,7 +2826,15 @@ impl App {
         });
         self.power_open = power_open;
         self.power_armed = power_armed;
-        self.mixer_open = mixer_open;
+        self.shade_page = page;
+        self.sheet = sheet;
+        if sheet_out.back {
+            self.sheet = Default::default();
+        }
+        if let Some(uri) = sheet_out.open {
+            shell::open(uri);
+            close = true;
+        }
         if let Some((i, v)) = mix_set {
             if let Some(a) = self.mix_apps.get_mut(i) {
                 a.set_volume(v);
@@ -2770,8 +2862,16 @@ impl App {
                 close = true;
                 self.grab_pending = Some((Grab::Text, Instant::now()));
             }
-            Some("monet:mixer") => {
-                self.mixer_open = true;
+            Some("monet:wifi") => self.sheet.show(crate::sheets::Sheet::Wifi),
+            Some("monet:bluetooth") => self.sheet.show(crate::sheets::Sheet::Bluetooth),
+            Some("monet:clipboard") => {
+                close = true;
+                self.launcher.open = false;
+                self.toggle_launcher();
+                self.launcher.mode = crate::launcher::Mode::Clipboard;
+            }
+            Some("monet:sound") => {
+                self.sheet.show(crate::sheets::Sheet::Sound);
                 self.mix_apps = crate::mixer::apps();
                 self.mix_read = Instant::now();
             }
@@ -2857,7 +2957,7 @@ impl App {
 
     fn app_icon(&mut self, ctx: &egui::Context, app: &str) -> Option<TextureHandle> {
         if let Some(item) = self.find_app(app) {
-            return self.icon_loader.as_mut()?.get(ctx, &item.path);
+            return self.icon_loader.as_mut()?.get(&item.path);
         }
         // Store apps have no Start-menu shortcut: use a running window's program.
         let a = app.to_lowercase();
@@ -3067,7 +3167,7 @@ fn status_pill(ui: &mut egui::Ui, p: &Palette, rect: Rect, sys: &crate::system::
     if notes > 0 {
         dot(ui, shown.right_top() + Vec2::new(-6.0, 2.0), notes, p);
     }
-    tooltip(ui, p, rect, resp.hovered(), &format!("{}  ·  Win+N", date_text()));
+    tooltip(ui, p, resp.id, rect, resp.hovered(), &format!("{}  ·  Win+N", date_text()));
     resp
 }
 
@@ -3134,7 +3234,7 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
         ui.painter().rect_filled(row, CornerRadius::same(18), crate::shade::mix(p.container, p.secondary_container, hover));
         let dot = Pos2::new(row.left() + 30.0, row.center().y);
         let icon = match e {
-            Extra::Window(_, _, _, exe) => loader.as_mut().and_then(|l| l.get(&ctx, exe)),
+            Extra::Window(_, _, _, exe) => loader.as_mut().and_then(|l| l.get(exe)),
             _ => None,
         };
         match icon {
@@ -3170,10 +3270,10 @@ fn ago(d: Duration) -> String {
     }
 }
 
-fn tooltip(ui: &egui::Ui, p: &Palette, anchor: Rect, show: bool, text: &str) {
+fn tooltip(ui: &egui::Ui, p: &Palette, id: Id, anchor: Rect, show: bool, text: &str) {
     // No tooltips over an open menu.
     let show = show && !egui::Popup::is_any_open(ui.ctx());
-    let t = ui.ctx().animate_bool_with_time(Id::new(("tip", text)), show, 0.12);
+    let t = ui.ctx().animate_bool_with_time(id.with("tip"), show, 0.12);
     if t <= 0.0 {
         return;
     }

@@ -263,21 +263,113 @@ pub fn run_helper(parent: u32) -> ! {
             }
         }
     });
+    let _ = thread::Builder::new().name("monet-watch".into()).spawn(move || Watch::run(parent));
     hook_loop(Some(parent));
     std::process::exit(0)
 }
 
-fn parent_alive(pid: u32) -> bool {
-    use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+/// Watches Monet from outside: with the taskbar hidden, a frozen or crashed
+/// Monet would leave no way to reach anything, so it is brought back.
+struct Watch {
+    pid: u32,
+    handle: windows::Win32::Foundation::HANDLE,
+    hung: u32,
+}
+
+impl Watch {
+    fn new(pid: u32) -> Self {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+        // SAFETY: plain call; the handle lives as long as this process.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid) }.unwrap_or_default();
+        Self { pid, handle, hung: 0 }
+    }
+
+    /// Runs on its own thread: asking a frozen window waits for it, and the
+    /// keyboard hook next door must never wait.
+    fn run(pid: u32) {
+        let mut watch = Self::new(pid);
+        while watch.tick() {
+            thread::sleep(std::time::Duration::from_secs(1));
+        }
+        std::process::exit(0);
+    }
+
+    /// Returns false once Monet is gone.
+    fn tick(&mut self) -> bool {
+        use windows::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::{GetExitCodeProcess, TerminateProcess, WaitForSingleObject}};
+        // SAFETY: calls on a handle this struct owns.
+        unsafe {
+            if self.handle.is_invalid() {
+                return false;
+            }
+            if WaitForSingleObject(self.handle, 0) != WAIT_TIMEOUT {
+                let mut code = 0u32;
+                let _ = GetExitCodeProcess(self.handle, &mut code);
+                if code != 0 {
+                    crate::shell::restore_taskbar();
+                    if crashed(code) {
+                        revive("crashed");
+                    }
+                }
+                return false;
+            }
+            self.hung = if window_hung(self.pid) { self.hung + 1 } else { 0 };
+            // Five silent rounds of two seconds each: more than any real work takes.
+            if self.hung >= 5 {
+                let _ = TerminateProcess(self.handle, 1);
+                let _ = WaitForSingleObject(self.handle, 3000);
+                crate::shell::restore_taskbar();
+                revive("froze");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Whether an exit code means the program fell over (a Rust panic or a
+/// Windows exception) rather than being closed or ended by someone.
+fn crashed(code: u32) -> bool {
+    code == 101 || (0xC000_0000..0xFFFF_0000).contains(&code) && code != 0xC000_013A && code != 0xC000_0142
+}
+
+fn window_hung(pid: u32) -> bool {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL},
+        },
+        core::BOOL,
     };
-    // SAFETY: the handle is closed before returning.
+    unsafe extern "system" fn each(hwnd: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the `(u32, bool)` below, alive during the enumeration.
+        unsafe {
+            let state = &mut *(l.0 as *mut (u32, bool));
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == state.0 && IsWindowVisible(hwnd).as_bool() {
+                // All windows live on one thread, so the first one speaks for all.
+                state.1 = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_BLOCK, 2000, None).0 == 0;
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut state = (pid, false);
+    // SAFETY: `state` outlives the synchronous call.
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
-        let _ = CloseHandle(h);
-        alive
+        let _ = EnumWindows(Some(each), LPARAM(&mut state as *mut _ as isize));
+    }
+    state.1
+}
+
+/// Starts Monet again, unless that was already tried a moment ago.
+fn revive(why: &str) {
+    let mark = std::env::temp_dir().join("monet-revived.txt");
+    let recent = std::fs::metadata(&mark).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 90);
+    let _ = std::fs::write(&mark, why);
+    if !recent && let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).spawn();
     }
 }
 
@@ -310,11 +402,6 @@ fn hook_loop(parent: Option<u32>) {
             if msg.message == WM_TIMER {
                 ticks += 1;
                 TICKS.fetch_add(1, Ordering::Relaxed);
-                if let Some(pid) = parent
-                    && !parent_alive(pid)
-                {
-                    return;
-                }
                 let lines = take_log();
                 if !lines.is_empty() {
                     use std::io::Write;
@@ -350,6 +437,13 @@ mod tests {
         COMBO.store(false, Ordering::Release);
         SWALLOWED.store(0, Ordering::Release);
         ACTIONS.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn only_real_crashes_revive() {
+        assert!(crashed(101) && crashed(0xC000_0005) && crashed(0xC000_0409));
+        // Task Manager, Stop-Process and Ctrl+C are someone's choice.
+        assert!(!crashed(1) && !crashed(u32::MAX) && !crashed(0xC000_013A));
     }
 
     // One test (they share the hook's statics).

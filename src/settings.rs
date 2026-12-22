@@ -107,8 +107,8 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Smart hides the dock only while a window covers it. Push the pointer to the bottom edge to bring it back.").font(text(12.0)).color(p.on_variant));
                 section(ui, p, "Startup");
-                if toggle(ui, p, "Start with Windows", "Monet starts by itself when you sign in to Windows.", autostart::enabled()) {
-                    autostart::set(!autostart::enabled());
+                if toggle(ui, p, "Start with Windows", "Monet starts by itself when you sign in to Windows.", crate::autostart::enabled()) {
+                    crate::autostart::set(!crate::autostart::enabled());
                 }
                 section(ui, p, "App drawer");
                 ui.label(egui::RichText::new("Right-click an app in the drawer to remove it from the list.").font(text(12.0)).color(p.on_variant));
@@ -179,37 +179,3 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
     out
 }
 
-
-/// Start with Windows: the per-user Run key.
-mod autostart {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    use std::{os::windows::process::CommandExt, process::Command};
-
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    /// 0 = not read yet, 1 = off, 2 = on.
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-
-    fn reg(args: &[&str]) -> bool {
-        Command::new("reg").args(args).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success())
-    }
-
-    pub fn enabled() -> bool {
-        if CACHE.load(Ordering::Relaxed) == 0 {
-            let on = reg(&["query", KEY, "/v", "Monet"]);
-            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        }
-        CACHE.load(Ordering::Relaxed) == 2
-    }
-
-    pub fn set(on: bool) {
-        let ok = if on {
-            let Ok(exe) = std::env::current_exe() else { return };
-            reg(&["add", KEY, "/v", "Monet", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"])
-        } else {
-            reg(&["delete", KEY, "/v", "Monet", "/f"])
-        };
-        if ok {
-            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        }
-    }
-}

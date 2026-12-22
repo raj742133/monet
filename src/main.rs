@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod apps;
+mod autostart;
 mod capture;
 mod claude;
 mod clipboard;
@@ -17,10 +18,12 @@ mod live;
 mod media;
 mod motion;
 mod preview;
+mod net;
 mod notifications;
 mod settings;
 mod signin;
 mod shade;
+mod sheets;
 mod shell;
 mod system;
 mod theme;
@@ -37,6 +40,20 @@ fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--show-taskbar") {
         shell::restore_taskbar();
         return Ok(());
+    }
+    // The installer and "Start with Windows" use this.
+    if let Some(i) = args.iter().position(|a| a == "--autostart") {
+        autostart::set(args.get(i + 1).is_some_and(|v| v == "on"));
+        return Ok(());
+    }
+    // One Monet at a time: a second launch opens the first one's settings.
+    if !shell::first_instance() {
+        return Ok(());
+    }
+    autostart::heal();
+    if args.iter().any(|a| a == "--startup") {
+        // At sign-in Monet can be up before Explorer is.
+        shell::wait_for_explorer(std::time::Duration::from_secs(30));
     }
     let hide_taskbar = !std::env::args().any(|a| a == "--keep-taskbar") && !apps::load_config().keep_taskbar;
     if hide_taskbar {
