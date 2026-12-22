@@ -529,7 +529,7 @@ pub fn power_sheet(ui: &mut egui::Ui, p: &Palette, armed: &mut Option<Power>) ->
 
 /// A wallpaper-and-style swatch: the circle split into the seed's primary,
 /// secondary and tertiary, as Android's "Wallpaper & style" shows them.
-fn swatch(ui: &mut egui::Ui, c: Pos2, r: f32, cols: (Color32, Color32, Color32), selected: bool, id: Id) -> egui::Response {
+pub fn swatch(ui: &mut egui::Ui, c: Pos2, r: f32, cols: (Color32, Color32, Color32), selected: bool, id: Id) -> egui::Response {
     let rect = Rect::from_center_size(c, Vec2::splat(r * 2.0 + 8.0));
     let resp = ui.interact(rect, id, Sense::click());
     let ctx = ui.ctx().clone();
@@ -663,7 +663,7 @@ pub fn settings_body(ui: &mut egui::Ui, p: &Palette, look: &mut crate::ui::Look,
             look.style = v;
             out.look_changed = true;
         }
-        section(ui, p, "Appearance");
+        section(ui, p, "Light or dark");
         if let Some(v) = chips(ui, p, &[("system", "Match Windows"), ("light", "Light"), ("dark", "Dark")], &look.mode, "mode") {
             look.mode = v;
             out.look_changed = true;

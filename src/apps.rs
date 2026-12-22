@@ -71,6 +71,16 @@ pub struct Config {
     /// The welcome tour has been shown.
     #[serde(default)]
     pub welcomed: bool,
+    /// Widgets on the desktop, by key (see widgets.rs).
+    #[serde(default = "default_widgets")]
+    pub widgets: Vec<String>,
+    /// Where dragged widgets were put, in points.
+    #[serde(default)]
+    pub widget_pos: std::collections::HashMap<String, (f32, f32)>,
+}
+
+pub fn default_widgets() -> Vec<String> {
+    crate::widgets::ALL.iter().map(|w| w.0.to_owned()).collect()
 }
 
 fn yes() -> bool {
@@ -115,6 +125,8 @@ pub fn load_config() -> Config {
         claude_activity: true,
         autostart: None,
         welcomed: false,
+        widgets: default_widgets(),
+        widget_pos: Default::default(),
     })
 }
 
@@ -174,6 +186,26 @@ pub fn display_name(exe: &Path) -> String {
     match c.next() {
         Some(f) if stem.chars().all(|ch| !ch.is_uppercase()) => f.to_uppercase().chain(c).collect(),
         _ => stem,
+    }
+}
+
+/// True for a window the user sees as an app: visible, not minimized, not a
+/// tool window, not hidden by Windows, titled, and not one of Monet's own.
+pub fn is_app_window(hwnd: HWND) -> bool {
+    // SAFETY: plain queries on a window handle; a dead one just answers no.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        cloaked == 0 && pid != own_pid()
     }
 }
 

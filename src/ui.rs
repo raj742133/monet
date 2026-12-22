@@ -128,7 +128,6 @@ pub struct App {
     corner_since: Option<Instant>,
     seen_notes: Option<std::collections::HashSet<u32>>,
     headsup: Option<(crate::notifications::Item, Instant)>,
-    dock_styled: bool,
     hud: Option<(u8, f32, Instant)>,
     last_sys: Option<(f32, bool, Option<f32>, bool)>,
     started: Instant,
@@ -138,6 +137,10 @@ pub struct App {
     settings_open: bool,
     /// Monet's settings window: the open page.
     settings_win: Option<u8>,
+    /// Tries left to bring that window to the front (it was just asked for).
+    settings_front: u8,
+    board: crate::widgets::Board,
+    tour: Option<crate::welcome::Tour>,
     island_autohide: bool,
     island_x: f32,
     claude_activity: bool,
@@ -236,6 +239,7 @@ impl App {
         let pending: PaletteSlot = Arc::new(Mutex::new(None));
         watch_wallpaper(pending.clone(), ctx.clone());
         crate::hook::start(ctx.clone());
+        shell::start_pulse(wake.clone());
         let dark = theme::is_dark_mode();
         theme::install_fonts(&ctx);
         theme::apply(&ctx, if dark { &base.1 } else { &base.0 }, dark);
@@ -322,7 +326,6 @@ impl App {
             corner_since: None,
             seen_notes: None,
             headsup: None,
-            dock_styled: false,
             hud: None,
             last_sys: None,
             started: Instant::now(),
@@ -330,10 +333,13 @@ impl App {
             clips: crate::clipboard::History::start(),
             power_open: std::env::var_os("MONET_POWER").is_some(),
             settings_open: std::env::var_os("MONET_SETTINGS").is_some(),
-            settings_win: std::env::var_os("MONET_SETTINGS_WIN").map(|_| 0),
+            settings_win: std::env::var("MONET_SETTINGS_WIN").ok().map(|v| v.parse().unwrap_or(0)),
+            settings_front: 20,
             island_autohide: apps::load_config().island_autohide,
             island_x: apps::load_config().island_x,
             claude_activity: apps::load_config().claude_activity,
+            board: { let c = apps::load_config(); crate::widgets::Board::new(c.widgets, c.widget_pos) },
+            tour: (!apps::load_config().welcomed || std::env::var_os("MONET_TOUR").is_some()).then(|| crate::welcome::Tour { page: std::env::var("MONET_TOUR").ok().and_then(|v| v.parse().ok()).unwrap_or(0) }),
             power_armed: None,
             tint: (u64::MAX, None),
             icon_loader: Some(crate::icons::Icons::start(ctx.clone())),
@@ -393,14 +399,32 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if !self.dock_styled {
-            self.dock_styled = shell::make_noactivate("Monet");
-        }
+        // Every frame: the window library rewrites the style whenever clicks
+        // start or stop falling through, and a dock that can take focus gets
+        // it when an app closes, then stays on top of the next one.
+        shell::make_noactivate("Monet");
         shell::clean_window("Monet");
         self.dock(ui);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Test hook: MONET_FRAMES logs, once a second, how often the shell
+        // redraws and what asked for it.
+        if std::env::var_os("MONET_FRAMES").is_some() {
+            thread_local!(static SEEN: std::cell::RefCell<(HashMap<String, u32>, u32, Option<Instant>)> = std::cell::RefCell::default());
+            let causes = ctx.repaint_causes();
+            SEEN.with_borrow_mut(|(m, n, at)| {
+                *n += 1;
+                for c in causes {
+                    *m.entry(c.to_string()).or_default() += 1;
+                }
+                if at.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) {
+                    debug_log(&format!("frames={n} {m:?}"));
+                    (*n, *at) = (0, Some(Instant::now()));
+                    m.clear();
+                }
+            });
+        }
         if let Some(seed) = self.pending_palette.lock().ok().and_then(|mut s| s.take()) {
             self.wall_seed = Some(seed);
             self.restyle();
@@ -430,14 +454,18 @@ impl eframe::App for App {
             self.entries = apps::entries(&self.pins);
             self.last_refresh = Instant::now();
         }
-        // Poll the cursor for the dock's edge reveal and the hot corner.
-        ctx.request_repaint_after(Duration::from_millis(60));
+        // The pulse thread wakes us for the pointer and window changes; while
+        // something is open the pointer is followed everywhere.
+        let open = self.panel_open || self.launcher.open || self.island.expanded || self.preview.is_some() || self.stack_open.is_some() || self.hud.is_some() || self.corner_since.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if open { 60 } else { 500 }));
 
         if shell::knocked() {
             self.settings_win = Some(self.settings_win.unwrap_or(0));
+            self.settings_front = 20;
         }
         if self.last_raise.elapsed() > Duration::from_secs(1) {
             shell::raise_all();
+            shell::settle_widgets();
             if self.hide_taskbar {
                 shell::keep_taskbar_hidden();
             }
@@ -516,6 +544,10 @@ impl eframe::App for App {
         if self.settings_win.is_some() {
             self.settings_window(ctx);
         }
+        if self.tour.is_some() {
+            self.welcome(ctx);
+        }
+        self.widgets(ctx);
         let shade = ctx.animate_value_with_time(Id::new("shade_t"), if self.panel_open && on_screen(ctx, "monet-panel") { 1.0 } else { 0.0 }, 0.26);
         if self.panel_open || shade > 0.01 {
             self.panel(ctx, shade);
@@ -563,7 +595,7 @@ fn save_tray(t: &[PathBuf]) {
 }
 
 fn debug_log(line: &str) {
-    if std::env::var_os("MONET_DEBUG").is_some() {
+    if std::env::var_os("MONET_DEBUG").is_some() || std::env::var_os("MONET_FRAMES").is_some() {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-ui.log")) {
             let _ = writeln!(f, "{:?} {line}", std::time::SystemTime::now());
@@ -576,7 +608,7 @@ fn debug_log(line: &str) {
 /// New transient windows start hidden and are shown once their first frames
 /// are painted: a transparent window shown earlier flashes white for a
 /// moment before the first frame lands.
-fn show_when_ready(ctx: &egui::Context) {
+pub fn show_when_ready(ctx: &egui::Context) {
     let n = ctx.cumulative_pass_nr();
     let root = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
     // Worked out before the closure: asking the context for anything while its
@@ -600,7 +632,7 @@ fn on_screen(ctx: &egui::Context, window: &str) -> bool {
     ctx.data(|d| d.get_temp::<(u64, bool)>(Id::new(("shown", ViewportId::from_hash_of(window))))).is_some_and(|(at, shown)| shown && at + 2 >= root)
 }
 
-fn place(ctx: &egui::Context, key: &str, pos: Pos2, size: Option<Vec2>) {
+pub fn place(ctx: &egui::Context, key: &str, pos: Pos2, size: Option<Vec2>) {
     let id = Id::new(("place", key));
     let new = (pos.x.round() as i32, pos.y.round() as i32, size.map(|s| (s.x.round() as i32, s.y.round() as i32)));
     if ctx.data(|d| d.get_temp::<(i32, i32, Option<(i32, i32)>)>(id)) != Some(new) {
@@ -1171,10 +1203,13 @@ impl App {
         // under it shows, and clicks go to the tab.
         let interactive = over && (self.island.armed || file_drag || heads.is_some() || live);
         let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if live && !over && !expanded && !self.island.armed && heads.is_none() { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
-        if cy < win.bottom() + 40.0 && cx >= win.left() - 80.0 && cx <= win.right() + 80.0 {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if pill.expand(60.0).contains(Pos2::new(cx, cy)) || on_bubble {
+            ctx.request_repaint_after(Duration::from_millis(if live || self.island.armed { 16 } else { 50 }));
         }
         let passthrough = !interactive;
+        if !passthrough {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let pass_changed = passthrough != self.island.passthrough;
         self.island.passthrough = passthrough;
         let local = pill.translate(Vec2::new(-win.left(), -lift));
@@ -1575,6 +1610,7 @@ impl App {
         }
         if open_settings {
             self.settings_win = Some(0);
+            self.settings_front = 20;
         }
         if open_shade {
             self.headsup = None;
@@ -1615,24 +1651,35 @@ impl App {
         let lib = self.library.snapshot();
         let vals = (self.config_autohide.clone(), self.island_autohide, self.claude_activity);
         let wall = self.wall_seed;
+        let widgets = self.board.on.clone();
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-settings"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             show_when_ready(&ctx);
+            shell::title_colors("Monet settings", p.container_low, p.on_surface);
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, claude_activity: vals.2, library: &lib };
+                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, claude_activity: vals.2, library: &lib, widgets: &widgets };
                 out = crate::settings::show(ui, &p, &mut page, &mut look, wall, &v);
             });
         });
         self.settings_win = if close { None } else { Some(page) };
+        if self.settings_front > 0 {
+            self.settings_front -= 1;
+            if shell::force_foreground("Monet settings") {
+                self.settings_front = 0;
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
         if out.look_changed && look != self.look {
             self.look = look;
             self.look.save();
             self.restyle();
         }
-        let mut c = apps::load_config();
+        // Read only when something changes: this runs on every frame.
+        let touched = out.autohide.is_some() || out.island_autohide.is_some() || out.claude_activity.is_some() || out.widgets.is_some() || out.tidy_widgets || out.reset_island;
+        let mut c = if touched { apps::load_config() } else { apps::Config::default() };
         let mut dirty = false;
         if let Some(a) = out.autohide {
             c.autohide = a.clone();
@@ -1648,6 +1695,20 @@ impl App {
             c.claude_activity = a;
             self.claude_activity = a;
             dirty = true;
+        }
+        if let Some(w) = out.widgets {
+            c.widgets = w.clone();
+            self.board.on = w;
+            dirty = true;
+        }
+        if out.tidy_widgets {
+            c.widget_pos.clear();
+            self.board.tidy();
+            dirty = true;
+        }
+        if out.tour {
+            self.tour = Some(crate::welcome::Tour { page: 0 });
+            self.settings_win = None;
         }
         if out.reset_island {
             c.island_x = 0.0;
@@ -1666,6 +1727,95 @@ impl App {
         }
         for cmd in out.lib {
             self.library.send(cmd);
+        }
+    }
+
+    /// The widgets on the wallpaper.
+    fn widgets(&mut self, ctx: &egui::Context) {
+        for c in self.board.take_commands() {
+            self.media.send(c);
+        }
+        if self.board.take_settings() {
+            self.settings_win = Some(3);
+            self.settings_front = 20;
+        }
+        if self.board.on.is_empty() {
+            return;
+        }
+        let sys = self.system.state.lock().map(|s| (s.battery, s.charging)).unwrap_or_default();
+        let stats = self.live.stats();
+        let mut d = crate::widgets::Data {
+            palette: Some(self.pal()),
+            weather: self.live.weather(),
+            battery: sys.0,
+            charging: sys.1,
+            cpu: stats.cpu,
+            ram: stats.ram,
+            cover: self.covers.1.clone(),
+            ..Default::default()
+        };
+        if let Ok(n) = self.media.now.lock() {
+            d.song = n.title.clone();
+            d.artist = n.artist.clone();
+            d.playing = n.playing;
+            d.active = n.active;
+            d.progress = if n.duration > 0.0 { n.position_now() / n.duration } else { 0.0 };
+        }
+        self.board.show(ctx, screen(ctx), d);
+    }
+
+    /// The first-run tour.
+    fn welcome(&mut self, ctx: &egui::Context) {
+        let Some(mut tour) = self.tour.take() else { return };
+        let p = self.pal();
+        let (sw, sh) = screen(ctx);
+        let size = crate::welcome::SIZE;
+        let at = Pos2::new((sw - size.x) / 2.0, (sh - size.y) / 2.0);
+        let builder = ViewportBuilder::default()
+            .with_title("Monet welcome")
+            .with_icon(app_icon())
+            .with_visible(false)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_inner_size(size)
+            .with_position(at);
+        let mut look = self.look.clone();
+        let wall = self.wall_seed;
+        let v = crate::welcome::Values { widgets: !self.board.on.is_empty(), island_autohide: self.island_autohide };
+        let mut out = crate::welcome::Out::default();
+        crate::settings::logo(ctx);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-welcome"), builder, |vui, _| {
+            let ctx = vui.ctx().clone();
+            shell::clean_window("Monet welcome");
+            show_when_ready(&ctx);
+            place(&ctx, "welcome", at, Some(size));
+            let close = ctx.input(|i| i.viewport().close_requested());
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
+                out = crate::welcome::show(ui, &p, &mut tour, &mut look, wall, &v);
+            });
+            out.done |= close;
+        });
+        if out.look_changed && look != self.look {
+            self.look = look;
+            self.look.save();
+            self.restyle();
+        }
+        if out.done || out.widgets.is_some() || out.island_autohide.is_some() {
+            let mut c = apps::load_config();
+            if let Some(on) = out.widgets {
+                c.widgets = if on { apps::default_widgets() } else { Vec::new() };
+                self.board.on = c.widgets.clone();
+            }
+            if let Some(on) = out.island_autohide {
+                c.island_autohide = on;
+                self.island_autohide = on;
+            }
+            c.welcomed |= out.done;
+            apps::save_config(&c);
+        }
+        if !out.done {
+            self.tour = Some(tour);
         }
     }
 
@@ -2554,6 +2704,7 @@ impl App {
                         }
                         C::MonetSettings => {
                             self.settings_win = Some(0);
+                            self.settings_front = 20;
                         }
                         C::EditSnippets => {
                             if let Some(p) = crate::emoji::snippets::ensure_file() {
@@ -2888,6 +3039,7 @@ impl App {
             }
             if o.all_settings {
                 self.settings_win = Some(0);
+                self.settings_front = 20;
                 close = true;
             }
             if o.look_changed && look != self.look {
@@ -3344,10 +3496,11 @@ fn dot(ui: &egui::Ui, at: Pos2, count: usize, p: &Palette) {
 
 
 /// Monet's icon as the window/taskbar icon.
-pub fn app_icon() -> egui::IconData {
-    let img = image::load_from_memory(include_bytes!("../assets/monet.png")).map(|i| i.resize(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8());
-    match img {
-        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
-        Err(_) => egui::IconData::default(),
-    }
+pub fn app_icon() -> std::sync::Arc<egui::IconData> {
+    // Decoded once: the windows that carry it ask for it on every frame.
+    static ICON: std::sync::LazyLock<std::sync::Arc<egui::IconData>> = std::sync::LazyLock::new(|| {
+        let img = image::load_from_memory(include_bytes!("../assets/monet.png")).map(|i| i.resize(256, 256, image::imageops::FilterType::Lanczos3).to_rgba8());
+        std::sync::Arc::new(img.map_or_else(|_| egui::IconData::default(), |i| egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }))
+    });
+    ICON.clone()
 }

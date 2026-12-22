@@ -8,10 +8,11 @@ use crate::{
     theme::Palette,
 };
 
-pub const PAGES: [(&str, &str); 6] = [
+pub const PAGES: [(&str, &str); 7] = [
     ("\u{E790}", "Appearance"),
     ("\u{E7F4}", "Dock"),
     ("\u{E8A5}", "Island"),
+    ("\u{E80F}", "Desktop"),
     ("\u{E8D6}", "Music"),
     ("\u{E765}", "Shortcuts"),
     ("\u{E946}", "About"),
@@ -22,6 +23,7 @@ pub struct Values<'a> {
     pub island_autohide: bool,
     pub claude_activity: bool,
     pub library: &'a library::State,
+    pub widgets: &'a [String],
 }
 
 #[derive(Default)]
@@ -34,9 +36,12 @@ pub struct Out {
     pub unhide_apps: bool,
     pub lib: Vec<library::Cmd>,
     pub windows_settings: bool,
+    pub widgets: Option<Vec<String>>,
+    pub tidy_widgets: bool,
+    pub tour: bool,
 }
 
-fn toggle(ui: &mut egui::Ui, p: &Palette, title: &str, sub: &str, on: bool) -> bool {
+pub fn toggle(ui: &mut egui::Ui, p: &Palette, title: &str, sub: &str, on: bool) -> bool {
     let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 74.0), Sense::click());
     ui.painter().text(row.left_top() + Vec2::new(4.0, 12.0), Align2::LEFT_TOP, title, medium(14.0), p.on_surface);
     let galley = ui.painter().layout(sub.to_owned(), text(12.0), p.on_variant, row.width() - 100.0);
@@ -57,6 +62,18 @@ fn button(ui: &mut egui::Ui, p: &Palette, label: &str, primary: bool) -> bool {
     ui.add(b).clicked()
 }
 
+/// The app logo as a texture, made once.
+pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = Id::new("monet-logo");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let ic = crate::ui::app_icon();
+    let t = ctx.load_texture("monet-logo", egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
+}
+
 /// The whole window's contents. `page` is the selected sidebar entry.
 pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui::Look, wall: Option<material_colors::color::Argb>, v: &Values) -> Out {
     let mut out = Out::default();
@@ -64,13 +81,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
     ui.painter().rect_filled(full, CornerRadius::ZERO, p.surface);
     let side = Rect::from_min_max(full.min, Pos2::new(full.left() + 210.0, full.bottom()));
     ui.painter().rect_filled(side, CornerRadius::ZERO, p.container_low);
-    let logo = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("monet-logo")));
-    let logo = logo.unwrap_or_else(|| {
-        let ic = crate::ui::app_icon();
-        let t = ui.ctx().load_texture("monet-logo", egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba), egui::TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("monet-logo"), t.clone()));
-        t
-    });
+    let logo = logo(ui.ctx());
     egui::Image::new(&logo).paint_at(ui, Rect::from_center_size(side.left_top() + Vec2::new(40.0, 28.0), Vec2::splat(32.0)));
     ui.painter().text(side.left_top() + Vec2::new(64.0, 28.0), Align2::LEFT_CENTER, "Monet", bold(22.0), p.on_surface);
     for (i, (glyph, name)) in PAGES.iter().enumerate() {
@@ -80,7 +91,15 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
         let t = crate::motion::spring(ui.ctx(), Id::new(("set-page-on", i)), if on { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
         let fill = mix(if resp.hovered() { p.container } else { Color32::TRANSPARENT }, p.secondary_container, t);
         ui.painter().rect_filled(rect, CornerRadius::same(21), fill);
-        ui.painter().text(rect.left_center() + Vec2::new(20.0, 0.0), Align2::CENTER_CENTER, *glyph, crate::shade::icon(15.0), mix(p.on_variant, p.on_secondary_container, t));
+        let ink = mix(p.on_variant, p.on_secondary_container, t);
+        let at = rect.left_center() + Vec2::new(20.0, 0.0);
+        if *name == "Island" {
+            // No glyph looks like it, so it is drawn: a pill at the top of a screen.
+            ui.painter().rect_stroke(Rect::from_center_size(at, Vec2::new(16.0, 13.0)), CornerRadius::same(3), egui::Stroke::new(1.2, ink), egui::StrokeKind::Inside);
+            ui.painter().rect_filled(Rect::from_center_size(at - Vec2::new(0.0, 2.5), Vec2::new(8.0, 3.0)), CornerRadius::same(2), ink);
+        } else {
+            ui.painter().text(at, Align2::CENTER_CENTER, *glyph, crate::shade::icon(15.0), ink);
+        }
         ui.painter().text(rect.left_center() + Vec2::new(42.0, 0.0), Align2::LEFT_CENTER, *name, medium(14.0), mix(p.on_surface, p.on_secondary_container, t));
         if resp.clicked() {
             *page = i as u8;
@@ -105,7 +124,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                     out.autohide = Some(a);
                 }
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Smart hides the dock only while a window covers it. Push the pointer to the bottom edge to bring it back.").font(text(12.0)).color(p.on_variant));
+                ui.label(egui::RichText::new("The dock steps aside only while a window covers it. Push the pointer to the bottom edge to bring it back.").font(text(12.0)).color(p.on_variant));
                 section(ui, p, "Startup");
                 if toggle(ui, p, "Start with Windows", "Monet starts by itself when you sign in to Windows.", crate::autostart::enabled()) {
                     crate::autostart::set(!crate::autostart::enabled());
@@ -132,6 +151,37 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 }
             }
             3 => {
+                ui.label(egui::RichText::new("Widgets live on your wallpaper, under every window. Drag them anywhere; right-click one to come back here.").font(text(12.0)).color(p.on_variant));
+                ui.add_space(12.0);
+                for row in crate::widgets::ALL.chunks(3) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (key, name, glyph, _) in row {
+                            let on = v.widgets.iter().any(|k| k == key);
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 118.0), Sense::click());
+                            let t = crate::motion::spring(ui.ctx(), Id::new(("wg", *key)), if on { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
+                            let fill = mix(p.container, p.primary_container, t);
+                            let ink = mix(p.on_variant, p.on_primary_container, t);
+                            ui.painter().rect_filled(r, CornerRadius::same((20.0 + 10.0 * t) as u8), if resp.hovered() { mix(fill, ink, 0.07) } else { fill });
+                            let c = r.center() - Vec2::new(0.0, 14.0);
+                            crate::widgets::cookie(ui.painter(), c, 26.0, 9, 0.05, t * 0.7, mix(p.container_highest, p.primary, t));
+                            ui.painter().text(c, Align2::CENTER_CENTER, *glyph, crate::shade::icon(20.0), mix(p.on_variant, p.on_primary, t));
+                            ui.painter().text(Pos2::new(r.center().x, r.bottom() - 22.0), Align2::CENTER_CENTER, *name, medium(13.0), ink);
+                            if resp.clicked() {
+                                let mut l = v.widgets.to_vec();
+                                if on { l.retain(|k| k != key) } else { l.push((*key).to_owned()) }
+                                out.widgets = Some(l);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_space(8.0);
+                if button(ui, p, "Line them up again", false) {
+                    out.tidy_widgets = true;
+                }
+            }
+            4 => {
                 use library::Status;
                 section(ui, p, "YouTube Music library");
                 let (msg, signed_in) = match &v.library.status {
@@ -153,8 +203,29 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("A browser window opens at music.youtube.com. Sign in there yourself; Monet never sees your password.").font(text(12.0)).color(p.on_variant));
+                ui.add_space(20.0);
+                section(ui, p, "Music helper");
+                let note = |ui: &mut egui::Ui, t: &str, c| ui.label(egui::RichText::new(t).font(text(13.0)).color(c));
+                if crate::helper::present() {
+                    note(ui, "Installed. Songs can play.", p.on_surface);
+                } else if crate::helper::state() == crate::helper::State::Working {
+                    note(ui, "Getting it from GitHub… this can take a minute.", p.primary);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                } else {
+                    if let crate::helper::State::Failed(e) = crate::helper::state() {
+                        note(ui, &e, p.error);
+                    } else {
+                        note(ui, "Not installed. Many songs won't play without it.", p.on_surface);
+                    }
+                    ui.add_space(10.0);
+                    if button(ui, p, "Get the music helper", true) {
+                        crate::helper::install();
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("The helper is yt-dlp, a free open-source program. Monet gets it from its official GitHub page and checks it against the published checksum.").font(text(12.0)).color(p.on_variant));
             }
-            4 => {
+            5 => {
                 for (keys, what) in [
                     ("Win", "Launcher and app search"),
                     ("Win + N", "Notification shade"),
@@ -173,6 +244,10 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 ui.label(egui::RichText::new("Monet — a Material You shell for Windows: dock, dynamic island, shade and launcher, written in Rust.").font(text(13.5)).color(p.on_surface));
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(text(12.5)).color(p.on_variant));
+                ui.add_space(16.0);
+                if button(ui, p, "Take the tour again", false) {
+                    out.tour = true;
+                }
             }
         }
     });

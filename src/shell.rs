@@ -49,7 +49,7 @@ pub fn raise_all() {
         unsafe {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() {
+            if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() && !window_title(hwnd).starts_with("Monet widget") {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
@@ -58,6 +58,64 @@ pub fn raise_all() {
     // SAFETY: the callback takes no state.
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(0));
+    }
+}
+
+fn window_title(hwnd: windows::Win32::Foundation::HWND) -> String {
+    let mut buf = [0u16; 64];
+    // SAFETY: the buffer is ours; only called for windows of this process.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Keeps the desktop widgets right above the desktop icons and under every
+/// app, also after "Show desktop" lifts the desktop above other windows.
+pub fn settle_widgets() {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, TRUE},
+        UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, GW_HWNDPREV, GetWindow, GetWindowThreadProcessId, HWND_BOTTOM, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos},
+    };
+    use windows::core::BOOL;
+    #[derive(Default)]
+    struct Scan {
+        /// Widgets, each with "an app's window is somewhere below it".
+        widgets: Vec<(HWND, bool)>,
+        misplaced: Vec<HWND>,
+        desktop: Option<HWND>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the Scan below, alive for the whole enumeration.
+        unsafe {
+            let s = &mut *(l.0 as *mut Scan);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() && window_title(hwnd).starts_with("Monet widget") {
+                if s.desktop.is_some() { s.misplaced.push(hwnd) } else { s.widgets.push((hwnd, false)) }
+            } else if s.desktop.is_none() {
+                if FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), None).is_ok_and(|h| !h.is_invalid()) {
+                    s.desktop = Some(hwnd);
+                } else {
+                    s.widgets.iter_mut().for_each(|w| w.1 = true);
+                }
+            }
+        }
+        TRUE
+    }
+    let mut s = Scan::default();
+    // SAFETY: the callback only touches `s`; the rest are z-order calls on our own windows.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut _ as isize));
+        let move_these = s.widgets.iter().filter(|w| w.1).map(|w| w.0).chain(s.misplaced.iter().copied());
+        for w in move_these {
+            let after = s.desktop.and_then(|d| GetWindow(d, GW_HWNDPREV).ok()).filter(|h| !h.is_invalid());
+            if after == Some(w) {
+                continue;
+            }
+            let _ = SetWindowPos(w, Some(after.unwrap_or(HWND_BOTTOM)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -84,7 +142,7 @@ static KNOCK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::n
 /// False when another Monet is running (it has been told to show itself).
 pub fn first_instance() -> bool {
     use windows::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, SetEvent},
     };
     // SAFETY: a named auto-reset event, kept open for the life of the process.
@@ -92,6 +150,17 @@ pub fn first_instance() -> bool {
         let Ok(e) = CreateEventW(None, false, false, w!(r"Local\MonetShell")) else { return true };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = SetEvent(e);
+            let _ = CloseHandle(e);
+            // It may be on its way out (an update, a quick restart): take over once it is gone.
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let Ok(e) = CreateEventW(None, false, false, w!(r"Local\MonetShell")) else { return false };
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    KNOCK.store(e.0 as isize, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                let _ = CloseHandle(e);
+            }
             return false;
         }
         KNOCK.store(e.0 as isize, std::sync::atomic::Ordering::Relaxed);
@@ -197,21 +266,27 @@ pub fn cursor() -> (f32, f32) {
 pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> Option<bool> {
     use windows::Win32::{
         Foundation::RECT,
-        UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic},
+        UI::WindowsAndMessaging::{GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic},
     };
-    // SAFETY: plain queries on the foreground handle.
+    // SAFETY: plain queries on the foreground handle and the ones below it.
     unsafe {
-        let h = GetForegroundWindow();
+        let mut h = GetForegroundWindow();
         if h.is_invalid() {
             return None;
         }
+        // One of Monet's own windows has focus: what counts is the app under it.
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut owner));
+        if owner == std::process::id() {
+            while !crate::apps::is_app_window(h) {
+                match GetWindow(h, GW_HWNDNEXT) {
+                    Ok(next) if !next.is_invalid() => h = next,
+                    _ => return Some(false),
+                }
+            }
+        }
         if IsIconic(h).as_bool() {
             return Some(false);
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == std::process::id() {
-            return None;
         }
         let mut class = [0u16; 64];
         let n = GetClassNameW(h, &mut class) as usize;
@@ -225,6 +300,47 @@ pub fn foreground_covers(left: f32, top: f32, right: f32, bottom: f32) -> Option
         }
         Some((r.left as f32) < right && (r.right as f32) > left && (r.top as f32) < bottom && (r.bottom as f32) > top)
     }
+}
+
+/// Watches the pointer and the front window on a small thread and calls
+/// `wake` only when they matter to the shell: the pointer is moving near the
+/// top or bottom edge, or another window came to the front or moved. The
+/// interface used to redraw 16 times a second just to find this out.
+pub fn start_pulse(wake: impl Fn() + Send + 'static) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::GetDpiForSystem,
+            WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CYSCREEN},
+        },
+    };
+    std::thread::spawn(move || {
+        let mut last = ((-1.0, -1.0), 0isize, RECT::default());
+        // Keeps the shell lively for a moment after the last change, for
+        // everything that waits a few hundred milliseconds (dwell, linger).
+        let mut until = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: plain queries; the rectangle is a live local.
+            let (h, scale, front, rect) = unsafe {
+                let f = GetForegroundWindow();
+                let mut r = RECT::default();
+                let _ = GetWindowRect(f, &mut r);
+                (GetSystemMetrics(SM_CYSCREEN) as f32, GetDpiForSystem() as f32 / 96.0, f.0 as isize, r)
+            };
+            let at = cursor();
+            let near = |y: f32| y <= 56.0 * scale || y >= h - 150.0 * scale;
+            let moved = at != last.0 && (near(at.1) || near(last.0.1));
+            if moved || front != last.1 || rect != last.2 {
+                until = Instant::now() + Duration::from_millis(900);
+            }
+            last = (at, front, rect);
+            if Instant::now() < until {
+                wake();
+            }
+        }
+    });
 }
 
 /// Locks the PC.
@@ -247,7 +363,9 @@ pub fn make_noactivate(title: &str) -> bool {
             return false;
         }
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+        if style & WS_EX_NOACTIVATE.0 as isize == 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+        }
         true
     }
 }
@@ -260,13 +378,16 @@ pub fn force_foreground(title: &str) -> bool {
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
         UI::{
             Input::KeyboardAndMouse::SetFocus,
-            WindowsAndMessaging::{BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow},
+            WindowsAndMessaging::{BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
         },
     };
     let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     // SAFETY: plain Win32 calls; the thread input is detached again before returning.
     unsafe {
         let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return false };
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
         let fg = GetForegroundWindow();
         if fg == h {
             return true;
@@ -281,6 +402,35 @@ pub fn force_foreground(title: &str) -> bool {
             let _ = AttachThreadInput(me, fg_thread, false);
         }
         ok
+    }
+}
+
+/// Paints the system title bar of one of our normal windows in the theme's
+/// own colours, so it reads as part of the page below it.
+pub fn title_colors(title: &str, bg: eframe::egui::Color32, fg: eframe::egui::Color32) {
+    use windows::Win32::{
+        Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        UI::WindowsAndMessaging::FindWindowW,
+    };
+    static LAST: std::sync::Mutex<(isize, u32)> = std::sync::Mutex::new((0, 0));
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let rgb = |c: eframe::egui::Color32| u32::from(c.r()) | u32::from(c.g()) << 8 | u32::from(c.b()) << 16;
+    // SAFETY: a lookup and DWM attributes on our own window.
+    unsafe {
+        let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return };
+        let want = (h.0 as isize, rgb(bg));
+        if let Ok(mut last) = LAST.lock() {
+            if *last == want {
+                return;
+            }
+            *last = want;
+        }
+        let dark = i32::from(bg.intensity() < 0.5);
+        let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+        for (attr, color) in [(DWMWA_CAPTION_COLOR, bg), (DWMWA_TEXT_COLOR, fg), (DWMWA_BORDER_COLOR, bg)] {
+            let v = rgb(color);
+            let _ = DwmSetWindowAttribute(h, attr, (&raw const v).cast(), 4);
+        }
     }
 }
 

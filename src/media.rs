@@ -169,7 +169,11 @@ fn open(own: &mut Own, now: &Mutex<NowPlaying>) -> bool {
     let Some(file) = ytm::download(&track.id) else {
         if let Ok(mut n) = now.lock() {
             n.title = track.title;
-            n.artist = "Couldn't load this track's audio".into();
+            n.artist = if crate::helper::present() {
+                "Couldn't load this track's audio".into()
+            } else {
+                "Get the music helper in Settings, Music".into()
+            };
             n.playing = false;
             n.active = true;
         }
@@ -210,6 +214,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
     let manager = Manager::RequestAsync().ok().and_then(|o| o.join().ok());
     let mut own: Option<Own> = None;
     let wake = Arc::new(wake);
+    let mut last_key = None;
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A command read ahead while collapsing a burst of "next" presses.
     let mut stash: Option<Cmd> = None;
@@ -456,7 +461,13 @@ fn worker(rx: mpsc::Receiver<Cmd>, now: Arc<Mutex<NowPlaying>>, search: Arc<Mute
             n.active = false;
             n.playing = false;
         }
-        wake();
+        // The interface moves a playing song along by itself; wake it only
+        // for something new.
+        let key = now.lock().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.active, n.cover_id, n.shuffle, n.repeat, n.up_next.len(), n.duration as i32, if n.playing { 0 } else { n.position as i32 })).ok();
+        if key != last_key {
+            last_key = key;
+            wake();
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod helper;
 mod apps;
 mod autostart;
 mod capture;
@@ -28,6 +29,8 @@ mod shell;
 mod system;
 mod theme;
 mod ui;
+mod welcome;
+mod widgets;
 mod ytm;
 
 use eframe::egui;

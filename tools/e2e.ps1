@@ -18,6 +18,7 @@ public class E {
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
  [DllImport("user32.dll")] public static extern void keybd_event(byte v, byte s, int f, IntPtr e);
  [StructLayout(LayoutKind.Sequential)] public struct R { public int l,t,r,b; }
@@ -58,7 +59,7 @@ $fg = [E]::GetForegroundWindow()
 Check "Win tap -> launcher" (Shown "Monet launcher") ("foreground: " + [E]::Text($fg) + " / " + [E]::Class($fg))
 Check "Win tap -> no Start menu" ([E]::Class($fg) -ne "Windows.UI.Core.CoreWindow") ""
 powershell -File tools\snap.ps1 | Out-Null
-Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("launcher_" + $_.Name) }
+Get-ChildItem snaps\win*.png | ForEach-Object { Move-Item -Force $_.FullName "snaps\launcher_$($_.Name)" }
 Esc; Start-Sleep 1
 Check "Esc closes launcher" (-not (Shown "Monet launcher")) ""
 
@@ -66,7 +67,7 @@ Check "Esc closes launcher" (-not (Shown "Monet launcher")) ""
 Tap @(0x5B, 0x4E); Start-Sleep 2
 Check "Win+N -> shade" (Shown "Monet notifications") ""
 powershell -File tools\snap.ps1 | Out-Null
-Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("shade_" + $_.Name) }
+Get-ChildItem snaps\win*.png | ForEach-Object { Move-Item -Force $_.FullName "snaps\shade_$($_.Name)" }
 Esc; Start-Sleep 1
 Check "Esc closes shade" (-not (Shown "Monet notifications")) ""
 Check "Win+N -> no launcher" (-not (Shown "Monet launcher")) ""
@@ -81,23 +82,30 @@ Check "Win+R -> no launcher" (-not (Shown "Monet launcher")) ""
 # 5. Dock auto-hide: hidden exactly when the foreground window covers the dock;
 #    the bottom edge reveals it.
 $dock = ([E]::Titled("Monet"))[0]
+# The dock window never moves; the bar slides inside it. So compare the strip
+# where the bar sits with what the shell itself reports.
+$bar = [E]::Rect($dock)
+$scale = [Math]::Max(1, [E]::GetDpiForWindow($dock) / 96.0)
+$barBottom = $screenH - 10 * $scale; $barTop = $barBottom - 68 * $scale
 function Covered() {
-  $f = [E]::GetForegroundWindow(); $r = [E]::Rect($f); $d = [E]::Rect($dock)
-  $c = [E]::Class($f)
-  if ($c -in "Progman","WorkerW") { return $false }
-  return ($r[0] -lt $d[2]) -and ($r[2] -gt $d[0]) -and ($r[3] -gt ($screenH - 150))
+  $f = [E]::GetForegroundWindow(); $r = [E]::Rect($f)
+  if ([E]::Class($f) -in "Progman","WorkerW") { return $false }
+  return ($r[0] -lt $bar[2]) -and ($r[2] -gt $bar[0]) -and ($r[1] -lt $barBottom) -and ($r[3] -gt $barTop)
 }
-Start-Sleep 1
-$cov = Covered; $top = ([E]::Rect($dock))[1]
-Check "dock hidden iff covered" (($top -ge $screenH - 2) -eq $cov) "covered=$cov top=$top fg=$([E]::Text([E]::GetForegroundWindow()))"
-[E]::SetCursorPos([int]($screenW/2), $screenH - 1) | Out-Null; Start-Sleep 1
-$top = ([E]::Rect($dock))[1]
-Check "bottom edge reveals dock" ($top -lt $screenH - 60) "dock top=$top"
-powershell -File tools\snap.ps1 | Out-Null
-Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("reveal_" + $_.Name) }
-[E]::SetCursorPos([int]($screenW/2), [int]($screenH/2)) | Out-Null; Start-Sleep 2
-$cov = Covered; $top = ([E]::Rect($dock))[1]
-Check "dock returns to covered state" (($top -ge $screenH - 2) -eq $cov) "covered=$cov top=$top"
+function DockShown() { (Get-Content "$env:TEMP\monet-dock.log" -Tail 1) -match "shown=1\.00" }
+# Another window may move at any moment: agree within 3 s, on an unchanged front window.
+function Agrees() {
+  for ($i = 0; $i -lt 12; $i++) { $c = Covered; $s = DockShown; if ($c -ne $s -and $c -eq (Covered)) { return $true }; Start-Sleep -Milliseconds 250 }
+  $false
+}
+if (Test-Path "$env:TEMP\monet-dock.log") {
+  Start-Sleep 1
+  Check "dock hidden iff covered" (Agrees) "covered=$(Covered) shown=$(DockShown)"
+  [E]::SetCursorPos([int]($screenW/2), $screenH - 1) | Out-Null; Start-Sleep 1
+  Check "bottom edge reveals dock" (DockShown) ""
+  [E]::SetCursorPos([int]($screenW/2), [int]($screenH/2)) | Out-Null; Start-Sleep 2
+  Check "dock returns to covered state" (Agrees) "covered=$(Covered) shown=$(DockShown)"
+} else { "SKIP  dock checks need Monet started with MONET_DEBUG=1" }
 
 # 6. A new notification pops up in the island (the window is fixed; the
 # pill appears inside it, so compare what is on screen there).
@@ -114,7 +122,7 @@ Start-Sleep 2
 $after = Dark (Snap)
 Check "heads-up shows the island" ($after -gt $before + 300) ("black pixels at the top: $before -> $after")
 powershell -File tools\snap.ps1 | Out-Null
-Get-ChildItem snaps\win*.png | ForEach-Object { Rename-Item $_.FullName ("headsup_" + $_.Name) }
+Get-ChildItem snaps\win*.png | ForEach-Object { Move-Item -Force $_.FullName "snaps\headsup_$($_.Name)" }
 [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($app)
 
 "--- $fails failure(s)"

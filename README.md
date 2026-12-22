@@ -26,7 +26,7 @@
 
 Monet replaces the Windows taskbar and Start menu with a small desktop shell of its own, themed like Android 16: Material You colours that follow your wallpaper, rounded everything, and springs instead of fades. It is one Rust program, and nothing in it is a fork of another shell.
 
-It is made of four pieces that share one theme:
+It is made of a few pieces that share one theme:
 
 <table>
 <tr>
@@ -34,10 +34,18 @@ It is made of four pieces that share one theme:
 <td width="50%" valign="top"><b>Dynamic island</b><br>A pill at the top of the screen for what is live: music, timers, downloads, notifications and what Claude Code is working on. It rests half transparent, turns solid when you point at it, and you can slide it sideways off your browser tabs.<br><br><img src="docs/img/island-music.png" alt="The island, playing music" width="420"></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Notification shade</b><br>Press <kbd>Win</kbd>+<kbd>N</kbd> for an Android-style shade: quick tiles, sliders and your notifications, grouped by app, with a power sheet.</td>
+<td width="50%" valign="top"><b>Notification shade</b><br>Press <kbd>Win</kbd>+<kbd>N</kbd> for an Android-style shade: quick tiles, sliders and your notifications, grouped by app, with a power sheet. Open the Wi-Fi tile to see nearby networks and switch between them, the Bluetooth tile for your devices, and the sound button to pick a speaker.</td>
 <td width="50%" valign="top"><b>Launcher</b><br>Press <kbd>Win</kbd> to search apps, files, settings, sums, emoji and your clipboard history. Store apps are included, and it speaks commands such as <code>snap left</code>.</td>
 </tr>
 </table>
+
+## Desktop widgets
+
+<div align="center">
+<img src="docs/img/widgets.png" alt="Clock, calendar, system and music widgets" width="760">
+</div>
+
+A clock, weather, calendar, system and music widget sit on the wallpaper, above your icons and under every app. Right-click one to open its settings, where you can turn each of them off.
 
 ## The island
 
@@ -102,11 +110,17 @@ Open it from the gear on the island, the shade, or the launcher (type `monet`). 
 2. Pick whether to add a desktop shortcut and start Monet with Windows.
 3. Monet adds itself to the Start menu, so it also shows up in its own launcher. Uninstall it from Windows' **Installed apps**; the uninstaller brings the Windows taskbar back.
 
+The first start opens a short tour of the dock, the island and the shade.
+
+<div align="center">
+<img src="docs/img/tour.png" alt="The welcome tour" width="560">
+</div>
+
 Monet hides the Windows taskbar while it runs and restores it when it quits. Run it with `--keep-taskbar` to leave the taskbar alone.
 
 ### Music playback
 
-Tracks play through [yt-dlp](https://github.com/yt-dlp/yt-dlp). Put `yt-dlp.exe` in `%APPDATA%\Monet` (or anywhere on your `PATH`). YouTube also asks yt-dlp to solve a small challenge in JavaScript; with **Node, Deno or Bun** on your `PATH` Monet turns that on, and playback stops failing at random. Without yt-dlp it falls back to a built-in extractor that works less often.
+Tracks play through [yt-dlp](https://github.com/yt-dlp/yt-dlp). Open **Settings → Music** and press **Get the music helper**: Monet fetches it from yt-dlp's official releases and checks it against the published checksum. A `yt-dlp.exe` in `%APPDATA%\Monet` or on your `PATH` works too. YouTube also asks yt-dlp to solve a small challenge in JavaScript; with **Node, Deno or Bun** on your `PATH` Monet turns that on, and playback stops failing at random. Without yt-dlp it falls back to a built-in extractor that works less often.
 
 ## Keyboard
 
@@ -144,7 +158,7 @@ Each piece is its own borderless transparent window, and the windows never move 
 
 - Claude activity and usage are read from your own `~/.claude` folder. Nothing is uploaded.
 - Google sign-in opens a throw-away Chrome or Edge window. After **you** sign in, Monet reads only the YouTube cookies from it, deletes the window's profile, and stores the session encrypted with Windows DPAPI under `%APPDATA%\Monet`. Monet never sees your password.
-- Weather comes from [wttr.in](https://wttr.in), fetched every 30 minutes; it places you approximately from your IP address. Apart from that, Monet only contacts YouTube (music, cover art) when you use the player, and the search sites you pick in the launcher.
+- Weather comes from [wttr.in](https://wttr.in), fetched every 30 minutes; it places you approximately from your IP address. Apart from that, Monet only contacts YouTube (music, cover art) when you use the player, GitHub when you ask for the music helper, and the search sites you pick in the launcher.
 
 ## Build it yourself
 

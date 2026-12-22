@@ -317,7 +317,10 @@ mod clients {
 
 
 /// `yt-dlp.exe` next to Monet, in `%APPDATA%\Monet`, or on the PATH.
-fn ytdlp() -> Option<std::path::PathBuf> {
+pub fn ytdlp() -> Option<std::path::PathBuf> {
+    if std::env::var_os("MONET_NO_HELPER").is_some() {
+        return None; // for testing a PC without it
+    }
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -359,7 +362,7 @@ fn download_with_ytdlp(id: &str, dir: &std::path::Path) -> Option<std::path::Pat
     for attempt in 0..3 {
         let _ = std::fs::remove_file(&out);
         let mut cmd = std::process::Command::new(&exe);
-        cmd.args(["-f", if attempt == 0 { "251/250/bestaudio[ext=webm]" } else { "bestaudio[ext=webm]/251/bestaudio" }, "--no-playlist", "--no-progress", "--quiet", "--retries", "3", "--socket-timeout", "20", "-o"])
+        cmd.args(["-f", if attempt == 0 { "251[filesize<30M]/250[filesize<30M]/249/250/251/bestaudio[ext=webm]" } else { "bestaudio[ext=webm]/251/bestaudio" }, "--no-playlist", "--no-progress", "--quiet", "--http-chunk-size", "10M", "--retries", "3", "--socket-timeout", "20", "-o"])
             .arg(&out)
             .arg(format!("https://music.youtube.com/watch?v={id}"))
             .creation_flags(0x0800_0000); // CREATE_NO_WINDOW

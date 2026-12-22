@@ -21,7 +21,7 @@ use windows::{
     },
 };
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct State {
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
@@ -220,10 +220,11 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
         }
         let mut now = read(&radios, vol.as_ref(), mic.as_ref());
         now.brightness = brightness;
-        if let Ok(mut s) = shared.lock() {
-            *s = now;
+        // Only a real change is worth a redraw.
+        let changed = shared.lock().is_ok_and(|mut s| std::mem::replace(&mut *s, now) != now);
+        if changed {
+            wake();
         }
-        wake();
     }
 }
 

@@ -4,6 +4,7 @@ param([int]$x1,[int]$y1,[int]$x2,[int]$y2,[int]$ms=400,[string]$Shot="")
 Add-Type -Namespace M -Name D -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, System.IntPtr e);'
 [M.D]::SetProcessDPIAware() | Out-Null
 [M.D]::SetCursorPos($x1,$y1) | Out-Null; Start-Sleep -Milliseconds 120
+. "$PSScriptRoot\guard.ps1"; Assert-Monet $x1 $y1
 [M.D]::mouse_event(2,0,0,0,[IntPtr]::Zero)
 $n = 20
 for ($i = 1; $i -le $n; $i++) {

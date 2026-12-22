@@ -6,3 +6,6 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 "Config dir: " + (Test-Path "$env:APPDATA\Monet")
 "Start menu: " + (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Monet.lnk")
 "Desktop:    " + (Test-Path ([Environment]::GetFolderPath('Desktop') + '\Monet.lnk'))
+"Helper:     " + (Test-Path "$env:APPDATA\Monet\yt-dlp.exe")
+"Files:      " + ((Get-ChildItem "$env:APPDATA\Monet" -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')
+"Running:    " + ((Get-Process monet -ErrorAction SilentlyContinue | ForEach-Object Path) -join ', ')
