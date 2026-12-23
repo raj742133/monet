@@ -150,22 +150,16 @@ pub fn paint(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, p: &Palet
             painter.image(tex.id(), Rect::from_center_size(r.center(), r.size() * 0.66), uv, Color32::WHITE);
         }
         3 => {
-            // ChromeOS / One UI style: each app keeps its own colour on a
-            // squircle plate that is a soft tone of that colour, lifted by a
-            // gentle gradient and a highlight along the top.
-            let r = rect.shrink(rect.width() * 0.02);
+            // ChromeOS / Pixel style: each app keeps its own colour on a flat
+            // squircle plate that is a soft tone of that colour.
+            let r = rect.shrink(rect.width() * 0.03);
             let tint = tint_for(tex);
             let dark = p.surface.r() < 128;
-            let base = if dark { mixc(p.container_highest, tint, 0.34) } else { mixc(Color32::WHITE, tint, 0.2) };
-            let top = if dark { mixc(base, Color32::WHITE, 0.1) } else { mixc(base, Color32::WHITE, 0.55) };
+            let base = if dark { mixc(p.container_highest, tint, 0.2) } else { mixc(Color32::WHITE, tint, 0.14) };
             let radius = CornerRadius::same((r.width() * 0.32) as u8);
-            painter.rect_filled(r.translate(egui::vec2(0.0, r.height() * 0.025)), radius, Color32::from_black_alpha(if dark { 70 } else { 28 }));
+            painter.rect_filled(r.translate(egui::vec2(0.0, r.height() * 0.025)), radius, Color32::from_black_alpha(if dark { 50 } else { 24 }));
             painter.rect_filled(r, radius, base);
-            // The lighter top half, as a rounded cap.
-            let cap = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.min.y + r.height() * 0.55));
-            painter.rect_filled(cap.shrink(r.width() * 0.01), CornerRadius { nw: radius.nw, ne: radius.ne, sw: (r.width() * 0.2) as u8, se: (r.width() * 0.2) as u8 }, top.gamma_multiply(0.55));
-            painter.rect_stroke(r, radius, egui::Stroke::new(1.0, Color32::from_white_alpha(if dark { 22 } else { 90 })), egui::StrokeKind::Inside);
-            painter.image(tex.id(), Rect::from_center_size(r.center(), r.size() * 0.64), uv, Color32::WHITE);
+            painter.image(tex.id(), Rect::from_center_size(r.center(), r.size() * 0.66), uv, Color32::WHITE);
         }
         2 => {
             let r = rect.shrink(rect.width() * 0.02);

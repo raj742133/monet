@@ -68,6 +68,18 @@ pub struct Config {
     /// Show what Claude Code is working on in the island.
     #[serde(default = "yes")]
     pub claude_activity: bool,
+    /// The island's colour: "dark", "light" or "system" (follows the theme).
+    #[serde(default = "default_island_theme")]
+    pub island_theme: String,
+    /// The desktop clock: "cookie", "stack", "dial" or "words".
+    #[serde(default = "default_clock_style")]
+    pub clock_style: String,
+    /// The desktop clock shows seconds.
+    #[serde(default = "yes")]
+    pub clock_seconds: bool,
+    /// 24-hour time, everywhere Monet writes it.
+    #[serde(default = "yes")]
+    pub clock_24h: bool,
     /// Start with Windows. None: never chosen.
     #[serde(default)]
     pub autostart: Option<bool>,
@@ -103,6 +115,13 @@ fn default_icons() -> String {
     "adaptive".into()
 }
 
+fn default_island_theme() -> String {
+    "dark".into()
+}
+fn default_clock_style() -> String {
+    "cookie".into()
+}
+
 fn default_autohide() -> String {
     "smart".into()
 }
@@ -127,6 +146,10 @@ pub fn load_config() -> Config {
         island_x: 0.0,
         qs_expanded: false,
         claude_activity: true,
+        island_theme: default_island_theme(),
+        clock_style: default_clock_style(),
+        clock_seconds: true,
+        clock_24h: true,
         autostart: None,
         welcomed: false,
         widgets: default_widgets(),

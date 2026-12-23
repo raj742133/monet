@@ -31,6 +31,9 @@ pub const ALL: [(&str, &str, &str, Vec2); 5] = [
 ];
 const GAP: f32 = 12.0;
 
+/// Clock styles: key and name.
+pub const CLOCKS: [(&str, &str); 4] = [("cookie", "Cookie"), ("stack", "Stacked"), ("dial", "Dial"), ("words", "Words")];
+
 pub fn title(key: &str) -> String {
     format!("Monet widget {key}")
 }
@@ -50,6 +53,9 @@ pub struct Data {
     pub active: bool,
     pub progress: f32,
     pub cover: Option<TextureHandle>,
+    pub clock_style: String,
+    pub clock_seconds: bool,
+    pub clock_24h: bool,
 }
 
 impl Data {
@@ -60,6 +66,8 @@ impl Data {
             && self.weather.as_ref().map(|w| (w.temp, w.code)) == o.weather.as_ref().map(|w| (w.temp, w.code))
             && (self.battery, self.charging, self.playing, self.active) == (o.battery, o.charging, o.playing, o.active)
             && self.song == o.song
+            && self.clock_style == o.clock_style
+            && (self.clock_seconds, self.clock_24h) == (o.clock_seconds, o.clock_24h)
             && self.cover.as_ref().map(|c| c.id()) == o.cover.as_ref().map(|c| c.id())
     }
 }
@@ -70,11 +78,12 @@ pub struct Board {
     pos: Arc<Mutex<HashMap<String, (f32, f32)>>>,
     sent: Arc<Mutex<Vec<Cmd>>>,
     settings: Arc<AtomicBool>,
+    next_clock: Arc<AtomicBool>,
 }
 
 impl Board {
     pub fn new(on: Vec<String>, pos: HashMap<String, (f32, f32)>) -> Self {
-        Self { on, data: Default::default(), pos: Arc::new(Mutex::new(pos)), sent: Default::default(), settings: Default::default() }
+        Self { on, data: Default::default(), pos: Arc::new(Mutex::new(pos)), sent: Default::default(), settings: Default::default(), next_clock: Default::default() }
     }
 
     /// Back to the default arrangement.
@@ -90,6 +99,11 @@ impl Board {
     /// Whether a widget was right-clicked (opens the Desktop settings).
     pub fn take_settings(&self) -> bool {
         self.settings.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the clock was clicked (moves to the next style).
+    pub fn take_next_clock(&self) -> bool {
+        self.next_clock.swap(false, Ordering::Relaxed)
     }
 
     pub fn show(&self, ctx: &egui::Context, screen: (f32, f32), data: Data) {
@@ -117,6 +131,7 @@ impl Board {
                 .with_inner_size(size)
                 .with_position(at);
             let (data, pos, sent, settings) = (self.data.clone(), self.pos.clone(), self.sent.clone(), self.settings.clone());
+            let next_clock = self.next_clock.clone();
             ctx.show_viewport_deferred(id, builder, move |ui, _| {
                 let ctx = ui.ctx().clone();
                 let name = title(key);
@@ -138,7 +153,13 @@ impl Board {
                     let lift = crate::motion::spring(&ctx, Id::new(("widget-lift", key)), if resp.dragged() { 1.0 } else { 0.0 }, crate::motion::FAST);
                     let r = r.shrink(2.0 + 4.0 * lift.max(0.0));
                     match key {
-                        "clock" => clock(ui, &p, r),
+                        "clock" => {
+                            if resp.clicked() {
+                                next_clock.store(true, Ordering::Relaxed);
+                                ctx.request_repaint_of(ViewportId::ROOT);
+                            }
+                            clock(ui, &p, r, &d);
+                        }
                         "weather" => weather(ui, &p, r, d.weather.as_ref()),
                         "calendar" => calendar(ui, &p, r),
                         "system" => vitals(ui, &p, r, &d),
@@ -302,112 +323,235 @@ fn local_time() -> (f32, f32, f32) {
     (t.wHour as f32, t.wMinute as f32, t.wSecond as f32)
 }
 
-fn clock(ui: &egui::Ui, p: &Palette, r: Rect) {
+fn clock(ui: &egui::Ui, p: &Palette, r: Rect, d: &Data) {
+    match d.clock_style.as_str() {
+        "stack" => stacked(ui, p, r, d),
+        "dial" => dial(ui, p, r, d),
+        "words" => words(ui, p, r),
+        _ => cookie_clock(ui, p, r, d.clock_seconds),
+    }
+}
+
+/// "Wed 23".
+fn day_text() -> String {
+    let (y, mo, d) = live::today();
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][live::weekday(y, mo, d) as usize % 7];
+    format!("{day} {d}")
+}
+
+/// Big digits, hours over minutes, as on a Pixel lock screen.
+/// "09" on a 24-hour clock, "9" on a 12-hour one.
+pub fn hour_text(h: u32, twenty_four: bool) -> String {
+    if twenty_four { format!("{h:02}") } else { ((h + 11) % 12 + 1).to_string() }
+}
+
+fn stacked(ui: &egui::Ui, p: &Palette, r: Rect, d: &Data) {
+    let painter = ui.painter();
+    painter.rect_filled(r, CornerRadius::same(48), p.primary_container);
+    let (h, m, s) = local_time();
+    let (h, m, s) = (h as u32, m as u32, s as u32);
+    let hour = hour_text(h, d.clock_24h);
+    let x = r.center().x;
+    let unit = r.height() / 180.0;
+    painter.text(Pos2::new(x, r.top() + 48.0 * unit), Align2::CENTER_CENTER, hour, bold(70.0 * unit), p.on_primary_container);
+    painter.text(Pos2::new(x, r.top() + 112.0 * unit), Align2::CENTER_CENTER, format!("{m:02}"), bold(70.0 * unit), p.primary);
+    let line = if d.clock_seconds { format!("{}  \u{2022}  {s:02}", day_text()) } else { day_text() };
+    painter.text(Pos2::new(x, r.bottom() - 22.0 * unit), Align2::CENTER_CENTER, line, medium(13.0), p.on_primary_container.gamma_multiply(0.75));
+}
+
+/// A plain round face with minute ticks and the four quarters numbered.
+fn dial(ui: &egui::Ui, p: &Palette, r: Rect, d: &Data) {
+    let painter = ui.painter();
+    let c = r.center();
+    let rad = r.width() / 2.0;
+    painter.circle_filled(c, rad, p.container);
+    for i in 0..60 {
+        let a = i as f32 / 60.0 * TAU - TAU / 4.0;
+        let big = i % 5 == 0;
+        // The quarters carry numbers instead.
+        if i % 15 == 0 {
+            continue;
+        }
+        let dir = Vec2::angled(a);
+        let (len, width, col) = if big { (8.0, 2.5, p.on_surface) } else { (3.0, 1.0, p.outline) };
+        painter.line_segment([c + dir * (rad - 8.0 - len), c + dir * (rad - 8.0)], Stroke::new(width, col));
+    }
+    for (i, n) in ["12", "3", "6", "9"].into_iter().enumerate() {
+        let at = c + Vec2::angled(i as f32 * TAU / 4.0 - TAU / 4.0) * (rad - 18.0);
+        painter.text(at, Align2::CENTER_CENTER, n, bold(15.0), p.on_surface);
+    }
+    let (h, m, s) = local_time();
+    let (ha, ma) = ((h % 12.0 + m / 60.0) / 12.0 * TAU, (m + s / 60.0) / 60.0 * TAU);
+    // The date moves up when a hand would cross it.
+    let low = [ha, ma].iter().any(|a| (a - TAU / 2.0).abs() < TAU / 12.0);
+    let date_y = if low { -rad * 0.34 } else { rad * 0.34 };
+    painter.text(c + Vec2::new(0.0, date_y), Align2::CENTER_CENTER, day_text(), medium(12.0), p.on_variant);
+    hand(painter, c, ha, 0.0, rad * 0.46, 7.0, p.on_surface);
+    hand(painter, c, ma, 0.0, rad * 0.68, 4.5, p.primary);
+    if d.clock_seconds {
+        hand(painter, c, s / 60.0 * TAU, -rad * 0.14, rad * 0.74, 1.6, p.tertiary);
+    }
+    painter.circle_filled(c, 5.0, if d.clock_seconds { p.tertiary } else { p.primary });
+    painter.circle_filled(c, 2.0, p.container);
+}
+
+/// The time to the nearest five minutes, one phrase per line.
+fn in_words(h: u32, m: u32) -> Vec<&'static str> {
+    const HOURS: [&str; 12] = ["twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
+    let five = (m + 2) / 5 * 5;
+    // Past the half hour it counts towards the next one.
+    let hour = HOURS[((h + u32::from(five > 30)) % 12) as usize];
+    let gap = match five.min(60 - five) {
+        0 => return vec![hour, "o'clock"],
+        5 => "five",
+        10 => "ten",
+        15 => "quarter",
+        20 => "twenty",
+        25 => "twenty-five",
+        _ => "half",
+    };
+    vec![gap, if five > 30 { "to" } else { "past" }, hour]
+}
+
+fn words(ui: &egui::Ui, p: &Palette, r: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(r, CornerRadius::same(36), p.tertiary_container);
+    let (h, m, _) = local_time();
+    let lines = in_words(h as u32, m as u32);
+    let (left, width) = (r.left() + 20.0, r.width() - 32.0);
+    let top = r.center().y - 12.0 - (lines.len() as f32 - 1.0) * 16.0;
+    for (i, line) in lines.iter().enumerate() {
+        // The hour is the word that matters.
+        let hour = i == if lines.len() == 2 { 0 } else { 2 };
+        let col = if hour { p.on_tertiary_container } else { p.on_tertiary_container.gamma_multiply(0.68) };
+        fit(painter, Pos2::new(left, top + i as f32 * 32.0), Align2::LEFT_CENTER, line, if hour { bold(29.0) } else { medium(27.0) }, col, width);
+    }
+    fit(painter, Pos2::new(left, r.bottom() - 22.0), Align2::LEFT_CENTER, &day_text(), medium(13.0), p.on_tertiary_container.gamma_multiply(0.75), width);
+}
+
+fn cookie_clock(ui: &egui::Ui, p: &Palette, r: Rect, seconds: bool) {
     let c = r.center();
     let rad = r.width() / 2.0;
     let painter = ui.painter();
     cookie(painter, c, rad, 12, 0.035, 0.0, p.primary_container);
+    // Hour marks, the quarters a little stronger.
+    for i in 0..12 {
+        let at = c + Vec2::angled(i as f32 / 12.0 * TAU) * rad * 0.80;
+        let (size, strength) = if i % 3 == 0 { (2.6, 0.6) } else { (1.6, 0.35) };
+        painter.circle_filled(at, size, p.on_primary_container.gamma_multiply(strength));
+    }
     let (h, m, s) = local_time();
-    let (y, mo, d) = live::today();
-    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][live::weekday(y, mo, d) as usize % 7];
-    // The date sits on whichever side the hands leave free.
+    // The date sits low, and moves only when a hand is in the way.
     let (ha, ma) = ((h % 12.0 + m / 60.0) / 12.0 * TAU, (m + s / 60.0) / 60.0 * TAU);
     let clear = |side: f32| {
         let off = |a: f32| { let d = (a - side).rem_euclid(TAU); d.min(TAU - d) };
         off(ha).min(off(ma))
     };
-    let side = [TAU / 2.0, 0.0, TAU / 4.0, TAU * 0.75].into_iter().fold(TAU / 2.0, |best, s| if clear(s) > clear(best) + 0.2 { s } else { best });
-    painter.text(c + Vec2::angled(side - TAU / 4.0) * rad * 0.48, Align2::CENTER_CENTER, format!("{day} {d}"), medium(14.0), p.on_primary_container.gamma_multiply(0.75));
-    hand(painter, c, ha, 0.0, rad * 0.42, 15.0, p.on_primary_container);
-    hand(painter, c, ma, 0.0, rad * 0.66, 9.0, p.primary);
-    painter.circle_filled(c, 3.0, p.primary_container);
-    painter.circle_filled(c + Vec2::angled(s / 60.0 * TAU - TAU / 4.0) * rad * 0.82, 6.0, p.tertiary);
+    let side = [TAU / 2.0, 0.0, TAU / 4.0, TAU * 0.75].into_iter().find(|s| clear(*s) > TAU / 9.0).unwrap_or(TAU / 2.0);
+    let date = painter.layout_no_wrap(day_text(), medium(12.0), p.on_primary_container);
+    let chip = Rect::from_center_size(c + Vec2::angled(side - TAU / 4.0) * rad * 0.46, date.size() + Vec2::new(18.0, 7.0));
+    painter.rect_filled(chip, CornerRadius::same(12), mix(p.primary_container, p.on_primary_container, 0.13));
+    painter.galley(chip.center() - date.size() / 2.0, date, p.on_primary_container);
+    hand(painter, c, ha, 0.0, rad * 0.44, 11.0, p.on_primary_container);
+    hand(painter, c, ma, 0.0, rad * 0.68, 7.0, p.primary);
+    painter.circle_filled(c, 7.0, p.primary);
+    painter.circle_filled(c, 2.5, p.primary_container);
+    if seconds {
+        painter.circle_filled(c + Vec2::angled(s / 60.0 * TAU - TAU / 4.0) * rad * 0.80, 5.5, p.tertiary);
+    }
 }
 
+/// Temperature and sky up top, the words below, the place last.
 fn weather(ui: &egui::Ui, p: &Palette, r: Rect, w: Option<&Weather>) {
-    // The icon's clouds are pale, so the shape is always a darker tone.
-    let dark = p.surface.intensity() < 0.5;
-    let (fill, ink) = if dark { (p.secondary_container, p.on_secondary_container) } else { (p.primary, p.on_primary) };
-    let c = r.center();
     let painter = ui.painter();
-    cookie(painter, c, r.width() / 2.0, 4, 0.07, TAU / 8.0, fill);
+    painter.rect_filled(r, CornerRadius::same(44), p.tertiary_container);
+    let ink = p.on_tertiary_container;
+    let sky = Pos2::new(r.right() - 48.0, r.top() + 50.0);
+    cookie(painter, sky, 33.0, 8, 0.07, 0.0, mix(p.tertiary_container, ink, 0.11));
+    let left = r.left() + 20.0;
+    let width = r.width() - 36.0;
     let Some(w) = w else {
-        painter.text(c, Align2::CENTER_CENTER, "Weather\nis on its way", medium(13.0), ink);
+        painter.text(sky, Align2::CENTER_CENTER, "\u{E753}", icon(26.0), ink);
+        fit(painter, Pos2::new(left, r.bottom() - 52.0), Align2::LEFT_CENTER, "Weather", bold(18.0), ink, width);
+        fit(painter, Pos2::new(left, r.bottom() - 30.0), Align2::LEFT_CENTER, "is on its way", text(13.0), ink, width);
         return;
     };
-    // Icon and temperature are centred as one group, however many digits there are.
-    let temp = painter.layout_no_wrap(format!("{}°", w.temp), bold(38.0), ink);
-    let (icon, gap) = (36.0, 14.0);
-    let left = c.x - (icon + gap + temp.size().x) / 2.0;
-    crate::island::weather_icon(painter, Pos2::new(left + icon / 2.0, c.y - 30.0), 27.0, w.code, p);
-    painter.galley(Pos2::new(left + icon + gap, c.y - 28.0 - temp.size().y / 2.0), temp, ink);
-    fit(painter, c + Vec2::new(0.0, 16.0), Align2::CENTER_CENTER, &w.desc, medium(14.0), ink, r.width() - 48.0);
-    if let Some(d) = w.days.first() {
-        painter.text(c + Vec2::new(0.0, 38.0), Align2::CENTER_CENTER, format!("{}° / {}°", d.max, d.min), text(13.0), ink.gamma_multiply(0.8));
+    crate::island::weather_icon(painter, sky, 29.0, w.code, p);
+    // A long reading ("-12°") drops a size rather than run into the sky.
+    let mut temp = painter.layout_no_wrap(format!("{}°", w.temp), bold(50.0), ink);
+    if temp.size().x > 78.0 {
+        temp = painter.layout_no_wrap(format!("{}°", w.temp), bold(38.0), ink);
     }
-    fit(painter, c + Vec2::new(0.0, 58.0), Align2::CENTER_CENTER, &w.place, text(11.5), ink.gamma_multiply(0.65), 90.0);
+    painter.galley(Pos2::new(left, sky.y - temp.size().y / 2.0), temp, ink);
+    fit(painter, Pos2::new(left, r.top() + 104.0), Align2::LEFT_CENTER, &w.desc, medium(15.0), ink, width);
+    if let Some(d) = w.days.first() {
+        painter.text(Pos2::new(left, r.top() + 125.0), Align2::LEFT_CENTER, format!("H {}°   L {}°", d.max, d.min), text(13.0), ink.gamma_multiply(0.85));
+    }
+    painter.text(Pos2::new(left, r.bottom() - 24.0), Align2::LEFT_CENTER, "\u{E707}", icon(12.0), ink);
+    fit(painter, Pos2::new(left + 16.0, r.bottom() - 24.0), Align2::LEFT_CENTER, &w.place, medium(12.5), ink, width - 16.0);
 }
 
 fn calendar(ui: &egui::Ui, p: &Palette, r: Rect) {
     let painter = ui.painter();
-    painter.rect_filled(r, CornerRadius::same(32), p.container);
+    painter.rect_filled(r, CornerRadius::same(36), p.container);
     let (y, m, today) = live::today();
     let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][(m as usize + 11) % 12];
-    painter.text(r.left_top() + Vec2::new(20.0, 23.0), Align2::LEFT_CENTER, month, bold(15.0), p.on_surface);
+    painter.text(r.left_top() + Vec2::new(18.0, 23.0), Align2::LEFT_CENTER, month, bold(17.0), p.on_surface);
+    painter.text(Pos2::new(r.right() - 18.0, r.top() + 23.0), Align2::RIGHT_CENTER, y.to_string(), medium(12.0), p.on_variant);
     let first = live::weekday(y, m, 1);
     let days = live::days_in_month(y, m);
     let rows = (first + days).div_ceil(7) as f32;
-    let cw = (r.width() - 24.0) / 7.0;
-    let top = r.top() + 58.0;
+    let cw = (r.width() - 20.0) / 7.0;
+    let top = r.top() + 56.0;
     let rh = (r.bottom() - 10.0 - top) / rows;
     for (k, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
-        painter.text(Pos2::new(r.left() + 12.0 + cw * (k as f32 + 0.5), r.top() + 46.0), Align2::CENTER_CENTER, *l, medium(10.0), p.primary);
+        let ink = if k == 0 || k == 6 { p.primary } else { p.on_variant };
+        painter.text(Pos2::new(r.left() + 10.0 + cw * (k as f32 + 0.5), r.top() + 47.0), Align2::CENTER_CENTER, *l, medium(10.5), ink);
     }
     for d in 1..=days {
         let k = first + d - 1;
-        let c = Pos2::new(r.left() + 12.0 + cw * ((k % 7) as f32 + 0.5), top + rh * ((k / 7) as f32 + 0.5));
+        let c = Pos2::new(r.left() + 10.0 + cw * ((k % 7) as f32 + 0.5), top + rh * ((k / 7) as f32 + 0.5));
         if d == today {
-            cookie(painter, c, 12.5, 8, 0.06, 0.0, p.primary);
+            cookie(painter, c, (rh * 0.62).clamp(11.0, 13.0), 8, 0.06, 0.0, p.primary);
         }
         let ink = if d == today {
             p.on_primary
         } else if d < today {
-            p.on_variant.gamma_multiply(0.6)
+            p.on_variant.gamma_multiply(0.75)
         } else {
             p.on_surface
         };
-        painter.text(c, Align2::CENTER_CENTER, d.to_string(), if d == today { bold(11.0) } else { text(11.0) }, ink);
+        painter.text(c, Align2::CENTER_CENTER, d.to_string(), if d == today { bold(12.0) } else { medium(12.0) }, ink);
     }
 }
 
+/// Three meters drawn like the panel's sliders, so nothing looks pressable.
 fn vitals(ui: &egui::Ui, p: &Palette, r: Rect, d: &Data) {
     let painter = ui.painter();
-    painter.rect_filled(r, CornerRadius::same(32), p.container);
+    painter.rect_filled(r, CornerRadius::same(36), p.container);
     let low = d.battery.is_some_and(|b| b <= 20) && !d.charging;
-    let mut rows: Vec<(&str, &str, f32, Color32, Color32)> = Vec::new();
+    let mut rows: Vec<(&str, &str, f32, Color32)> = Vec::new();
     if let Some(b) = d.battery {
-        let (f, i) = if low { (p.error_container, p.on_error_container) } else { (p.primary, p.on_primary) };
-        rows.push((if d.charging { "\u{E945}" } else { "\u{E83F}" }, "Battery", b as f32 / 100.0, f, i));
+        let glyph = if d.charging { "\u{E945}" } else { "\u{E83F}" };
+        rows.push((glyph, "Battery", b as f32 / 100.0, if low { p.error } else { p.primary }));
     }
-    rows.push(("\u{E950}", "CPU", d.cpu, p.secondary_container, p.on_secondary_container));
-    rows.push(("\u{E964}", "Memory", d.ram, p.tertiary_container, p.on_tertiary_container));
-    let inner = r.shrink(12.0);
-    let gap = 8.0;
-    let h = (inner.height() - gap * (rows.len() - 1) as f32) / rows.len() as f32;
-    for (k, (glyph, name, v, fill, ink)) in rows.into_iter().enumerate() {
+    rows.push(("\u{E950}", "CPU", d.cpu, p.secondary));
+    rows.push(("\u{E964}", "Memory", d.ram, p.tertiary));
+    let (block, gap) = (34.0, 20.0);
+    let (x0, x1) = (r.left() + 18.0, r.right() - 18.0);
+    let top = r.center().y - (rows.len() as f32 * (block + gap) - gap) / 2.0;
+    for (k, (glyph, name, v, col)) in rows.into_iter().enumerate() {
         let v = v.clamp(0.0, 1.0);
-        let row = Rect::from_min_size(inner.min + Vec2::new(0.0, k as f32 * (h + gap)), Vec2::new(inner.width(), h));
-        let radius = CornerRadius::same(20);
-        painter.rect_filled(row, radius, p.container_highest);
-        // Clipping keeps the fill's left end round at any level.
-        let edge = row.left() + row.width() * v;
-        painter.with_clip_rect(Rect::from_min_max(row.min, Pos2::new(edge, row.bottom()))).rect_filled(row, radius, fill);
-        // Text is drawn twice so it reads on both sides of the fill's edge.
-        for (clip, ink) in [(Rect::from_min_max(row.min, Pos2::new(edge, row.bottom())), ink), (Rect::from_min_max(Pos2::new(edge, row.top()), row.max), p.on_surface)] {
-            let q = painter.with_clip_rect(clip);
-            q.text(row.left_center() + Vec2::new(22.0, 0.0), Align2::CENTER_CENTER, glyph, icon(15.0), ink);
-            q.text(row.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, name, medium(12.5), ink);
-            q.text(row.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, format!("{:.0}%", v * 100.0), bold(13.0), ink);
+        let y = top + k as f32 * (block + gap);
+        painter.text(Pos2::new(x0 + 8.0, y + 9.0), Align2::CENTER_CENTER, glyph, icon(14.0), col);
+        painter.text(Pos2::new(x0 + 23.0, y + 9.0), Align2::LEFT_CENTER, name, medium(12.5), p.on_variant);
+        painter.text(Pos2::new(x1, y + 9.0), Align2::RIGHT_CENTER, format!("{:.0}%", v * 100.0), bold(16.0), p.on_surface);
+        let bar = |a: f32, b: f32| Rect::from_min_max(Pos2::new(a, y + 25.0), Pos2::new(b, y + 33.0));
+        let at = x0 + ((x1 - x0) * v).max(8.0);
+        painter.rect_filled(bar(x0, at), CornerRadius::same(4), col);
+        if at + 12.0 < x1 {
+            painter.rect_filled(bar(at + 4.0, x1), CornerRadius::same(4), p.container_highest);
+            painter.circle_filled(Pos2::new(x1 - 4.0, y + 29.0), 2.0, col);
         }
     }
 }
@@ -427,9 +571,14 @@ fn music(ui: &mut egui::Ui, p: &Palette, r: Rect, d: &Data) -> Vec<Cmd> {
     let buttons = if d.active { 120.0 } else { 0.0 };
     let w = r.right() - 16.0 - buttons - x;
     let (song, artist) = if d.active { (d.song.as_str(), d.artist.as_str()) } else { ("Nothing playing", "Search for a song in the island") };
-    fit(ui.painter(), Pos2::new(x, r.top() + 34.0), Align2::LEFT_CENTER, song, bold(15.0), p.on_surface, w);
-    fit(ui.painter(), Pos2::new(x, r.top() + 54.0), Align2::LEFT_CENTER, artist, text(12.5), p.on_variant, w);
+    let top = r.top() + 34.0;
+    fit(ui.painter(), Pos2::new(x, top), Align2::LEFT_CENTER, song, bold(15.0), p.on_surface, w);
+    fit(ui.painter(), Pos2::new(x, top + 20.0), Align2::LEFT_CENTER, artist, text(12.5), p.on_variant, w);
     if !d.active {
+        // The progress wave at rest, so the card keeps its shape when music starts.
+        let y = r.top() + 80.0;
+        let pts: Vec<Pos2> = (0..=((w - 12.0) / 2.0) as usize).map(|k| x + k as f32 * 2.0).map(|px| Pos2::new(px, y + (px * 0.32).sin() * 2.5)).collect();
+        ui.painter().add(Shape::line(pts, Stroke::new(3.0, p.outline_variant)));
         return out;
     }
     // The wavy progress line of Material 3 Expressive.
@@ -460,6 +609,25 @@ fn music(ui: &mut egui::Ui, p: &Palette, r: Rect, d: &Data) -> Vec<Cmd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twelve_hour_clocks() {
+        for (h, long, short) in [(0, "00", "12"), (9, "09", "9"), (12, "12", "12"), (21, "21", "9")] {
+            assert_eq!(hour_text(h, true), long);
+            assert_eq!(hour_text(h, false), short);
+        }
+    }
+
+    #[test]
+    fn the_time_in_words() {
+        assert_eq!(in_words(15, 0), ["three", "o'clock"]);
+        assert_eq!(in_words(15, 2), ["three", "o'clock"]);
+        assert_eq!(in_words(15, 19), ["twenty", "past", "three"]);
+        assert_eq!(in_words(3, 30), ["half", "past", "three"]);
+        assert_eq!(in_words(12, 44), ["quarter", "to", "one"]);
+        assert_eq!(in_words(23, 58), ["twelve", "o'clock"]);
+        assert_eq!(in_words(0, 33), ["twenty-five", "to", "one"]);
+    }
 
     #[test]
     fn default_board_has_no_overlaps_or_holes() {

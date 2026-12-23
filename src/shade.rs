@@ -50,81 +50,93 @@ pub fn icon_button(ui: &mut egui::Ui, center: Pos2, size: f32, glyph: &str, fill
     resp
 }
 
-/// One compact row: clock and date, battery chip, settings and power.
-/// Returns (settings, power) clicks.
+/// Clock and date on the left; battery, then settings and power as a
+/// connected pair on the right. Returns (settings, power) clicks.
 pub fn header(ui: &mut egui::Ui, p: &Palette, st: &State, clock: &str, date: &str) -> (bool, bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADER_H), Sense::hover());
     let painter = ui.painter().clone();
     let cy = rect.center().y;
-    painter.text(Pos2::new(rect.left() + 2.0, cy - 8.0), Align2::LEFT_CENTER, clock, bold(30.0), p.on_surface);
-    painter.text(Pos2::new(rect.left() + 3.0, cy + 17.0), Align2::LEFT_CENTER, date, medium(12.0), p.on_variant);
-    let settings = icon_button(ui, Pos2::new(rect.right() - 64.0, cy), 40.0, "\u{E713}", p.container_highest, p.on_surface, Id::new("hdr-settings")).clicked();
-    let power = icon_button(ui, Pos2::new(rect.right() - 20.0, cy), 40.0, "\u{E7E8}", p.primary_container, p.on_primary_container, Id::new("hdr-power")).clicked();
+    painter.text(Pos2::new(rect.left() + 4.0, cy - 9.0), Align2::LEFT_CENTER, clock, bold(36.0), p.on_surface);
+    painter.text(Pos2::new(rect.left() + 6.0, cy + 19.0), Align2::LEFT_CENTER, date, medium(12.5), p.on_variant);
+    let button = |x: f32, left: bool, glyph: &str, fill: Color32, ink: Color32, id: &str| {
+        let r = Rect::from_min_size(Pos2::new(x, cy - 20.0), Vec2::new(42.0, 40.0));
+        let resp = ui.interact(r, Id::new(id), Sense::click());
+        let hover = spring(ui.ctx(), Id::new((id, "hover")), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
+        let press = spring(ui.ctx(), Id::new((id, "press")), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, motion::FAST);
+        // Outer corners are round, the two facing each other are tight;
+        // a pressed button rounds off those too and stands on its own.
+        let (outer, inner) = (20, (6.0 + 10.0 * press.clamp(0.0, 1.0)) as u8);
+        let corners = if left { CornerRadius { nw: outer, sw: outer, ne: inner, se: inner } } else { CornerRadius { nw: inner, sw: inner, ne: outer, se: outer } };
+        ui.painter().rect_filled(r, corners, mix(fill, ink, 0.08 * hover));
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, icon(15.0), ink);
+        resp.clicked()
+    };
+    let settings = button(rect.right() - 87.0, true, "\u{E713}", p.container_high, p.on_surface, "hdr-settings");
+    let power = button(rect.right() - 42.0, false, "\u{E7E8}", p.primary_container, p.on_primary_container, "hdr-power");
     if let Some(b) = st.battery {
-        let label = format!("{b}%");
-        let w = 70.0;
-        let chip = Rect::from_min_size(Pos2::new(rect.right() - 94.0 - w, cy - 13.0), Vec2::new(w, 26.0));
         let low = b <= 20 && !st.charging;
-        painter.rect_filled(chip, radius(13.0), if low { p.error_container } else { p.container_high });
-        let ink = if low { p.on_error_container } else { p.on_surface };
+        let ink = if low { p.error } else { p.on_surface };
         let glyph = if st.charging { "\u{EBB5}" } else { "\u{EBAA}" };
-        painter.text(chip.left_center() + Vec2::new(17.0, 0.0), Align2::CENTER_CENTER, glyph, icon(14.0), ink);
-        painter.text(chip.left_center() + Vec2::new(31.0, 0.0), Align2::LEFT_CENTER, label, medium(12.5), ink);
+        let g = painter.layout_no_wrap(format!("{b}%"), medium(12.5), ink);
+        let right = rect.right() - 87.0 - 14.0;
+        let x = right - g.size().x;
+        painter.text(Pos2::new(x - 13.0, cy), Align2::CENTER_CENTER, glyph, icon(16.0), ink);
+        painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g, ink);
     }
     (settings, power)
 }
 
-pub const HEADER_H: f32 = 48.0;
-const SLIDER_H: f32 = 44.0;
+pub const HEADER_H: f32 = 56.0;
+const SLIDER_H: f32 = 40.0;
+/// Room a button beside a slider takes (the volume row's mixer button).
+const SLIDER_MORE: f32 = 44.0;
 
-/// The M3 Expressive slider: a tall track split by a thin handle, the icon
-/// inside the filled part. Returns the new value while dragged or clicked.
+/// The M3 Expressive slider: icon, a track split by a thin handle, then the
+/// value. Returns the new value while dragged or clicked, and whether the icon
+/// was clicked.
 pub fn slider(ui: &mut egui::Ui, p: &Palette, id: Id, value: f32, glyph: &str, label: &str) -> (Option<f32>, bool) {
     let h = SLIDER_H;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click_and_drag());
     let ctx = ui.ctx().clone();
     let shown = spring(&ctx, id.with("v"), value, motion::DEFAULT).clamp(0.0, 1.0);
-    let gap = 6.0;
-    let handle_w = 4.0;
-    let min_fill = 48.0;
-    let x = rect.left() + min_fill + (rect.width() - min_fill - gap - handle_w / 2.0) * shown;
-    let big = 16.0;
-    let small = 4.0;
-    // At the top end the active part fills the track.
-    let full = ((shown - 0.96) / 0.04).clamp(0.0, 1.0);
-    let active = Rect::from_min_max(rect.min, Pos2::new(x - gap - handle_w / 2.0 + (rect.right() - (x - gap - handle_w / 2.0)) * full, rect.bottom()));
-    let inactive = Rect::from_min_max(Pos2::new(x + gap + handle_w / 2.0, rect.top() + 4.0), Pos2::new(rect.right(), rect.bottom() - 4.0));
+    let gap = 5.0;
+    let track = Rect::from_min_max(Pos2::new(rect.left() + 42.0, rect.center().y - 11.0), Pos2::new(rect.right() - 46.0, rect.center().y + 11.0));
+    let (from, to) = (track.left() + 8.0, track.right() - 2.0);
+    let x = from + (to - from) * shown;
     let painter = ui.painter();
-    if inactive.width() > 1.0 {
-        painter.rect_filled(inactive, CornerRadius { nw: small as u8, sw: small as u8, ne: big as u8, se: big as u8 }, p.secondary_container);
+    let (big, small) = (11u8, 3u8);
+    let active = Rect::from_min_max(track.min, Pos2::new(x - gap, track.bottom()));
+    let inactive = Rect::from_min_max(Pos2::new(x + gap, track.top()), track.max);
+    if active.width() > 1.0 {
+        painter.rect_filled(active, CornerRadius { nw: big, sw: big, ne: small, se: small }, p.primary);
     }
-    let end = (small + (big - small) * full) as u8;
-    painter.rect_filled(active, CornerRadius { nw: big as u8, sw: big as u8, ne: end, se: end }, p.primary);
+    if inactive.width() > 1.0 {
+        painter.rect_filled(inactive, CornerRadius { nw: small, sw: small, ne: big, se: big }, p.secondary_container);
+    }
+    if inactive.width() > 16.0 {
+        painter.circle_filled(inactive.right_center() - Vec2::new(8.0, 0.0), 2.0, p.on_secondary_container);
+    }
     let grab = resp.dragged() || resp.is_pointer_button_down_on();
     let hw = spring(&ctx, id.with("grab"), if grab { 2.0 } else { 4.0 }, motion::FAST);
-    // At either end the handle would float on its own as a stray line:
-    // show it only with track on both sides, or while dragging.
-    let ends = (shown.min(1.0 - shown) * 25.0).clamp(0.0, 1.0);
-    let handle = spring(&ctx, id.with("handle"), if grab { 1.0 } else { ends }, motion::EFFECTS);
-    if handle > 0.02 {
-        painter.rect_filled(Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(hw, (h + 4.0) * handle)), radius(2.0), p.primary.gamma_multiply(handle));
+    painter.rect_filled(Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(hw, 36.0)), radius(2.0), p.primary);
+
+    let icon_hit = Rect::from_min_size(rect.min, Vec2::new(36.0, h));
+    let over_icon = resp.hover_pos().is_some_and(|pos| icon_hit.contains(pos));
+    if over_icon {
+        painter.circle_filled(icon_hit.center(), 17.0, p.on_surface.gamma_multiply(0.09));
     }
-    painter.text(rect.left_center() + Vec2::new(24.0, 0.0), Align2::CENTER_CENTER, glyph, icon(18.0), p.on_primary);
+    painter.text(icon_hit.center(), Align2::CENTER_CENTER, glyph, icon(17.0), p.on_surface);
     // While dragging, the label shows where the handle is, not the old value.
     let live = format!("{}%", (shown * 100.0).round() as i32);
     let label = if grab { live.as_str() } else { label };
-    if inactive.width() > 60.0 {
-        painter.text(inactive.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, label, medium(13.0), p.on_secondary_container);
-    } else if active.width() > 120.0 {
-        painter.text(active.right_center() - Vec2::new(14.0, 0.0), Align2::RIGHT_CENTER, label, medium(13.0), p.on_primary);
-    }
-    let icon_hit = Rect::from_min_size(rect.min, Vec2::new(48.0, h));
+    painter.text(rect.right_center() - Vec2::new(2.0, 0.0), Align2::RIGHT_CENTER, label, medium(12.5), p.on_variant);
+
     let icon_clicked = resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| icon_hit.contains(pos));
     let mut out = None;
     if let Some(pos) = resp.interact_pointer_pos()
         && (resp.dragged() || (resp.clicked() && !icon_clicked))
     {
-        let v = ((pos.x - rect.left() - min_fill) / (rect.width() - min_fill - gap)).clamp(0.0, 1.0);
+        let v = ((pos.x - from) / (to - from)).clamp(0.0, 1.0);
         motion::snap(&ctx, id.with("v"), v);
         out = Some(v);
     }
@@ -140,8 +152,9 @@ struct Tile<'a> {
     wide: bool,
 }
 
-/// One tile; returns its click. Off tiles are pills, on tiles morph to a
-/// rounder square and take the primary colour, pressing squishes them.
+/// One tile; returns its click. A wide tile is a card with its state in the
+/// icon; a small one is a shape with its name underneath. On tiles morph to a
+/// rounder square, pressing squishes them.
 fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response {
     let id = Id::new(("tile", t.id));
     let resp = ui.interact(rect, id, Sense::click());
@@ -151,64 +164,71 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
     let press = spring(&ctx, id.with("press"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, motion::FAST);
     let shape = spring(&ctx, id.with("shape"), if on { 1.0 } else { 0.0 }, motion::FAST);
     let hover = spring(&ctx, id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
-    let full = rect.height() / 2.0;
-    let r = full + (18.0 - full) * shape - press * 9.0;
-    let shown = rect.shrink(press * 2.5);
-    let fill = mix(p.container_highest, p.primary, onf);
-    let ink = mix(p.on_surface, p.on_primary, onf);
-    let fill = mix(fill, ink, 0.07 * hover);
-    let fill = if t.on.is_none() { fill.gamma_multiply(0.55) } else { fill };
-    ui.painter().rect_filled(shown, radius(r), fill);
+    let dim = |c: Color32| if t.on.is_none() { c.gamma_multiply(0.55) } else { c };
+    let body = if t.wide { rect } else { Rect::from_min_size(rect.min, Vec2::new(rect.width(), SHAPE_H)) };
+    let full = body.height() / 2.0;
+    let r = full + (if t.wide { 20.0 } else { 15.0 } - full) * shape - press * 8.0;
+    let shown = body.shrink(press * 2.5);
     if t.wide {
-        let c = Pos2::new(shown.left() + 28.0, shown.center().y);
-        ui.painter().circle_filled(c, 18.0, mix(p.container_high, mix(p.on_primary, p.primary, 0.75), onf));
+        let fill = mix(p.container_high, p.primary_container, onf);
+        let ink = mix(p.on_surface, p.on_primary_container, onf);
+        ui.painter().rect_filled(shown, radius(r), dim(mix(fill, ink, 0.07 * hover)));
+        let c = Pos2::new(shown.left() + 29.0, shown.center().y);
+        ui.painter().circle_filled(c, 19.0, dim(mix(p.container_highest, p.primary, onf)));
         ui.painter().text(c, Align2::CENTER_CENTER, t.glyph, icon(16.0), mix(p.on_surface, p.on_primary, onf));
-        let x = shown.left() + 54.0;
+        let x = shown.left() + 57.0;
         if let Some(sub) = &t.sub {
-            let w = shown.right() - x - 30.0;
-            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y - 9.0), t.label, medium(14.0), ink, w);
-            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y + 10.0), sub, text(12.0), ink.gamma_multiply(0.75), w);
-            ui.painter().text(Pos2::new(shown.right() - 18.0 + 2.0 * hover, shown.center().y), Align2::CENTER_CENTER, "\u{E76C}", icon(11.0), ink.gamma_multiply(0.7));
+            let w = shown.right() - x - 28.0;
+            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y - 9.0), t.label, medium(13.5), ink, w);
+            crate::sheets::line(ui.painter(), Pos2::new(x, shown.center().y + 10.0), sub, text(12.0), ink.gamma_multiply(0.8), w);
+            ui.painter().text(Pos2::new(shown.right() - 16.0 + 2.0 * hover, shown.center().y), Align2::CENTER_CENTER, "\u{E76C}", icon(10.0), ink.gamma_multiply(0.7));
         } else {
-            ui.painter().text(Pos2::new(x, shown.center().y), Align2::LEFT_CENTER, t.label, medium(14.0), ink);
+            ui.painter().text(Pos2::new(x, shown.center().y), Align2::LEFT_CENTER, t.label, medium(13.5), ink);
         }
+        return resp;
+    }
+    let fill = mix(p.container_high, p.primary, onf);
+    let ink = mix(p.on_surface, p.on_primary, onf);
+    ui.painter().rect_filled(shown, radius(r), dim(mix(fill, ink, 0.08 * hover)));
+    ui.painter().text(shown.center(), Align2::CENTER_CENTER, t.glyph, icon(17.0), dim(ink));
+    // The name sits under the icon: nobody should have to guess a glyph.
+    let short = match t.id {
+        "plane" => "Airplane",
+        "dnd" => "Silent",
+        "dark" => "Dark",
+        "eye" => "Eye comfort",
+        "mic" => if on { "Mic on" } else { "Mic off" },
+        "power" => match t.sub.as_deref().unwrap_or("Power") {
+            "Best efficiency" => "Efficiency",
+            "Best performance" => "Performance",
+            s => s,
+        },
+        "shot" => "Screenshot",
+        "hotspot" => "Hotspot",
+        "awake" => "Keep awake",
+        "pick" => "Pick colour",
+        "ocr" => "Copy text",
+        "snip" => "Clipboard",
+        _ => t.label,
+    };
+    let name = dim(mix(p.on_variant, p.on_surface, onf.max(hover)));
+    let at = Pos2::new(rect.center().x, rect.top() + SHAPE_H + 11.0);
+    let g = ui.painter().layout_no_wrap(short.to_owned(), medium(10.5), name);
+    if g.size().x <= rect.width() {
+        ui.painter().galley(at - g.size() / 2.0, g, name);
     } else {
-        // The name sits under the icon: nobody should have to guess a glyph.
-        let short = match t.id {
-            "plane" => "Airplane",
-            "dnd" => "Silent",
-            "dark" => "Dark",
-            "eye" => "Eye comfort",
-            "mic" => if on { "Mic on" } else { "Mic off" },
-            "power" => match t.sub.as_deref().unwrap_or("Power") {
-                "Best efficiency" => "Efficiency",
-                "Best performance" => "Performance",
-                s => s,
-            },
-            "shot" => "Screenshot",
-            "hotspot" => "Hotspot",
-            "awake" => "Keep awake",
-            "pick" => "Pick colour",
-            "ocr" => "Copy text",
-            "snip" => "Clipboard",
-            _ => t.label,
-        };
-        ui.painter().text(shown.center() - Vec2::new(0.0, 8.0), Align2::CENTER_CENTER, t.glyph, icon(16.0), ink);
-        let g = ui.painter().layout_no_wrap(short.to_owned(), medium(10.5), ink);
-        if g.size().x <= shown.width() - 12.0 {
-            ui.painter().galley(shown.center() + Vec2::new(-g.size().x / 2.0, 8.0), g, ink);
-        } else {
-            crate::sheets::line(ui.painter(), Pos2::new(shown.left() + 6.0, shown.center().y + 15.0), short, medium(10.5), ink, shown.width() - 12.0);
-        }
+        crate::sheets::line(ui.painter(), Pos2::new(rect.left(), at.y), short, medium(10.5), name, rect.width());
     }
-    if !t.wide {
-        return resp.on_hover_text(match &t.sub {
-            Some(s) => format!("{}  ·  {s}", t.label),
-            None => t.label.to_owned(),
-        });
-    }
-    resp
+    resp.on_hover_text(match &t.sub {
+        Some(s) => format!("{}  ·  {s}", t.label),
+        None => t.label.to_owned(),
+    })
 }
+
+/// Heights of a wide tile, of a small tile's shape, and of a small tile with its name.
+const WIDE_H: f32 = 58.0;
+const SHAPE_H: f32 = 44.0;
+const SMALL_H: f32 = 62.0;
 
 /// The volume slider; with `more`, a button beside it opens the sound panel.
 pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bool) -> bool {
@@ -218,7 +238,7 @@ pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bo
     let mut open = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let w = ui.available_width() - if more { 54.0 } else { 0.0 };
+        let w = ui.available_width() - if more { SLIDER_MORE } else { 0.0 };
         let (v, mute) = ui.allocate_ui(Vec2::new(w, SLIDER_H), |ui| slider(ui, p, Id::new(("sl-vol", more)), level, glyph, &label)).inner;
         if let Some(v) = v {
             sys.send(S::Volume(v));
@@ -227,8 +247,8 @@ pub fn volume(ui: &mut egui::Ui, p: &Palette, sys: &System, st: &State, more: bo
             sys.send(S::ToggleMute);
         }
         if more {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(54.0, SLIDER_H), Sense::hover());
-            open = icon_button(ui, Pos2::new(r.right() - 22.0, r.center().y), SLIDER_H, "\u{E9E9}", p.container_highest, p.on_surface, Id::new("sound-open")).clicked();
+            let (r, _) = ui.allocate_exact_size(Vec2::new(SLIDER_MORE, SLIDER_H), Sense::hover());
+            open = icon_button(ui, Pos2::new(r.right() - 18.0, r.center().y), 36.0, "\u{E9E9}", p.container_highest, p.on_surface, Id::new("sound-open")).on_hover_text("Sound mixer").clicked();
         }
     });
     open
@@ -243,16 +263,20 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
     let mut action = None;
     let st = sys.state.lock().map(|s| *s).unwrap_or_default();
     let gap = 10.0;
-    if let Some(b) = st.brightness {
-        let (v, _) = slider(ui, p, Id::new("sl-bright"), b, "\u{E706}", &format!("{}%", (b * 100.0).round() as i32));
-        if let Some(v) = v {
-            sys.send(S::Brightness(v));
+    egui::Frame::new().fill(p.container).corner_radius(radius(26.0)).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if let Some(b) = st.brightness {
+            // As wide as the volume track below, which has the mixer button.
+            let w = ui.available_width() - SLIDER_MORE;
+            let (v, _) = ui.allocate_ui(Vec2::new(w, SLIDER_H), |ui| slider(ui, p, Id::new("sl-bright"), b, "\u{E706}", &format!("{}%", (b * 100.0).round() as i32))).inner;
+            if let Some(v) = v {
+                sys.send(S::Brightness(v));
+            }
         }
-        ui.add_space(8.0);
-    }
-    if volume(ui, p, sys, &st, true) {
-        action = Some("monet:sound");
-    }
+        if volume(ui, p, sys, &st, true) {
+            action = Some("monet:sound");
+        }
+    });
     ui.add_space(gap);
 
     let on_off = |b: Option<bool>| match b {
@@ -306,13 +330,13 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
     let width = ui.available_width();
     let cols = 4.0;
     let cell = (width - gap * (cols - 1.0)) / cols;
-    let h = 54.0;
     let origin = ui.cursor().min;
     // Two rows collapsed (wide tiles and four small ones), all of them open.
     let total_rows = (tiles.iter().map(|t| if t.0.wide { 2 } else { 1 }).sum::<usize>() as f32 / cols).ceil();
     let t_open = spring(ui.ctx(), Id::new("qs-open"), if *expanded { 1.0 } else { 0.0 }, motion::DEFAULT).clamp(0.0, 1.0);
-    let rows_shown = 2.0 + (total_rows - 2.0) * t_open;
-    let shown_h = rows_shown * (h + gap) - gap;
+    // The wide tiles are the first row, the small ones fill those under it.
+    let top = |row: f32| if row < 1.0 { 0.0 } else { WIDE_H + gap + (row - 1.0) * (SMALL_H + gap) };
+    let shown_h = top(1.0) + SMALL_H + (total_rows - 2.0) * (SMALL_H + gap) * t_open;
     let area = Rect::from_min_size(origin, Vec2::new(width, shown_h));
     // Tiles rising into view are cut off at the grid's edge, not drawn over the card.
     let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -324,7 +348,7 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
             col = 0.0;
             row += 1.0;
         }
-        let rect = Rect::from_min_size(origin + Vec2::new(col * (cell + gap), row * (h + gap)), Vec2::new(cell * span + gap * (span - 1.0), h));
+        let rect = Rect::from_min_size(origin + Vec2::new(col * (cell + gap), top(row)), Vec2::new(cell * span + gap * (span - 1.0), if t.wide { WIDE_H } else { SMALL_H }));
         if rect.top() >= area.bottom() {
             col += span;
             continue;
@@ -363,11 +387,11 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
     }
     ui.allocate_exact_size(Vec2::new(width, shown_h), Sense::hover());
     // The handle: a small pill that opens or folds the rest of the tiles.
-    let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
-    let pill = Rect::from_center_size(Pos2::new(strip.center().x, strip.center().y + 2.0), Vec2::new(96.0, 22.0));
+    let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+    let pill = Rect::from_center_size(Pos2::new(strip.center().x, strip.center().y + 1.0), Vec2::new(96.0, 22.0));
     let resp = ui.interact(pill, Id::new("qs-handle"), Sense::click());
     let hover = spring(ui.ctx(), Id::new("qs-handle-hover"), if resp.hovered() { 1.0 } else { 0.0 }, motion::EFFECTS);
-    ui.painter().rect_filled(pill, radius(11.0), mix(p.container_high, p.on_surface, 0.08 * hover));
+    ui.painter().rect_filled(pill, radius(11.0), p.on_surface.gamma_multiply(0.08 * hover));
     let (word, glyph) = if *expanded { ("Less", "\u{E70E}") } else { ("More", "\u{E70D}") };
     ui.painter().text(pill.center() - Vec2::new(9.0, 0.0), Align2::CENTER_CENTER, word, medium(11.5), p.on_variant);
     ui.painter().text(pill.center() + Vec2::new(19.0, 1.0), Align2::CENTER_CENTER, glyph, icon(9.0), p.on_variant);

@@ -24,6 +24,10 @@ pub struct Values<'a> {
     pub claude_activity: bool,
     /// Where the island sits: "left", "centre" or "right".
     pub island_place: &'a str,
+    pub island_theme: &'a str,
+    pub clock_style: &'a str,
+    pub clock_seconds: bool,
+    pub clock_24h: bool,
     pub library: &'a library::State,
     pub widgets: &'a [String],
 }
@@ -35,6 +39,10 @@ pub struct Out {
     pub island_autohide: Option<bool>,
     pub claude_activity: Option<bool>,
     pub island_place: Option<String>,
+    pub island_theme: Option<String>,
+    pub clock_style: Option<String>,
+    pub clock_seconds: Option<bool>,
+    pub clock_24h: Option<bool>,
     pub unhide_apps: bool,
     pub lib: Vec<library::Cmd>,
     pub windows_settings: bool,
@@ -146,6 +154,11 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                     out.claude_activity = Some(!v.claude_activity);
                 }
                 ui.add_space(10.0);
+                section(ui, p, "Colour");
+                if let Some(theme) = chips(ui, p, &[("dark", "Dark"), ("light", "Light"), ("system", "Match theme")], v.island_theme, "set-island-theme") {
+                    out.island_theme = Some(theme);
+                }
+                ui.add_space(10.0);
                 section(ui, p, "Position");
                 if let Some(place) = chips(ui, p, &[("left", "Left corner"), ("centre", "Centre"), ("right", "Right corner")], v.island_place, "set-island") {
                     out.island_place = Some(place);
@@ -182,6 +195,20 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 ui.add_space(8.0);
                 if button(ui, p, "Line them up again", false) {
                     out.tidy_widgets = true;
+                }
+                ui.add_space(14.0);
+                section(ui, p, "Clock");
+                if let Some(style) = chips(ui, p, &crate::widgets::CLOCKS, v.clock_style, "set-clock") {
+                    out.clock_style = Some(style);
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Or click the clock on your wallpaper to try the next one.").font(text(12.0)).color(p.on_variant));
+                ui.add_space(8.0);
+                if toggle(ui, p, "24-hour time", "For the clock, the island, the dock and the shade.", v.clock_24h) {
+                    out.clock_24h = Some(!v.clock_24h);
+                }
+                if toggle(ui, p, "Show seconds", "A second hand, or a running count, on the desktop clock.", v.clock_seconds) {
+                    out.clock_seconds = Some(!v.clock_seconds);
                 }
             }
             4 => {

@@ -138,6 +138,11 @@ pub fn seed_for(source: &str, wallpaper: Option<Argb>) -> Argb {
 
 /// Applies a palette to egui's style.
 pub fn apply(ctx: &egui::Context, p: &Palette, dark: bool) {
+    ctx.set_visuals(visuals(p, dark));
+}
+
+/// The same style as a value, for a surface that keeps its own light or dark.
+pub fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = p.container;
@@ -150,7 +155,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette, dark: bool) {
     // egui frames windows and panels with a stroke; Monet draws its own edges.
     v.window_stroke = egui::Stroke::NONE;
     v.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-    ctx.set_visuals(v);
+    v
 }
 
 pub fn is_dark_mode() -> bool {
