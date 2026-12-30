@@ -1,5 +1,6 @@
 //! Material You widgets that live on the wallpaper, under every window: a
-//! cookie clock, the weather, the month, the PC's vitals and what's playing.
+//! cookie clock, the weather, the month, the PC's vitals, what's playing, a
+//! line about today, a to-do list and a sticky note.
 //!
 //! Each widget is its own small window and a *deferred* viewport, so it paints
 //! on its own schedule (about once a second at most) and never slows the dock.
@@ -16,19 +17,25 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Mesh, Pos2, Rect, Se
 use crate::{
     live::{self, Weather},
     media::Cmd,
+    notes::Pad,
     shade::{bold, icon, medium, mix, text},
     shell,
     theme::Palette,
 };
 
 /// Key, name, glyph and size in points.
-pub const ALL: [(&str, &str, &str, Vec2); 5] = [
+pub const ALL: [(&str, &str, &str, Vec2); 8] = [
+    ("glance", "At a Glance", "\u{E890}", Vec2::new(388.0, 56.0)),
     ("clock", "Clock", "\u{E823}", Vec2::new(188.0, 188.0)),
     ("weather", "Weather", "\u{E706}", Vec2::new(188.0, 188.0)),
     ("calendar", "Calendar", "\u{E787}", Vec2::new(188.0, 188.0)),
     ("system", "Battery and PC", "\u{E950}", Vec2::new(188.0, 188.0)),
+    ("todo", "To-do", "\u{E9D5}", Vec2::new(188.0, 188.0)),
+    ("note", "Sticky note", "\u{E70B}", Vec2::new(188.0, 188.0)),
     ("music", "Music", "\u{E8D6}", Vec2::new(388.0, 112.0)),
 ];
+/// What is on the wallpaper before anyone chooses.
+pub const DEFAULT_ON: [&str; 5] = ["clock", "weather", "calendar", "system", "music"];
 const GAP: f32 = 12.0;
 
 /// Clock styles: key and name.
@@ -56,6 +63,10 @@ pub struct Data {
     pub clock_style: String,
     pub clock_seconds: bool,
     pub clock_24h: bool,
+    /// The next thing on today's list: when, and what.
+    pub next: Option<(String, String)>,
+    /// Which reading of the calendar this is.
+    pub agenda: u64,
 }
 
 impl Data {
@@ -66,6 +77,8 @@ impl Data {
             && self.weather.as_ref().map(|w| (w.temp, w.code)) == o.weather.as_ref().map(|w| (w.temp, w.code))
             && (self.battery, self.charging, self.playing, self.active) == (o.battery, o.charging, o.playing, o.active)
             && self.song == o.song
+            && self.next == o.next
+            && self.agenda == o.agenda
             && self.clock_style == o.clock_style
             && (self.clock_seconds, self.clock_24h) == (o.clock_seconds, o.clock_24h)
             && self.cover.as_ref().map(|c| c.id()) == o.cover.as_ref().map(|c| c.id())
@@ -79,11 +92,12 @@ pub struct Board {
     sent: Arc<Mutex<Vec<Cmd>>>,
     settings: Arc<AtomicBool>,
     next_clock: Arc<AtomicBool>,
+    pad: Arc<Mutex<Pad>>,
 }
 
 impl Board {
     pub fn new(on: Vec<String>, pos: HashMap<String, (f32, f32)>) -> Self {
-        Self { on, data: Default::default(), pos: Arc::new(Mutex::new(pos)), sent: Default::default(), settings: Default::default(), next_clock: Default::default() }
+        Self { on, data: Default::default(), pos: Arc::new(Mutex::new(pos)), sent: Default::default(), settings: Default::default(), next_clock: Default::default(), pad: Arc::new(Mutex::new(Pad::load())) }
     }
 
     /// Back to the default arrangement.
@@ -132,11 +146,14 @@ impl Board {
                 .with_position(at);
             let (data, pos, sent, settings) = (self.data.clone(), self.pos.clone(), self.sent.clone(), self.settings.clone());
             let next_clock = self.next_clock.clone();
+            let pad = self.pad.clone();
             ctx.show_viewport_deferred(id, builder, move |ui, _| {
                 let ctx = ui.ctx().clone();
                 let name = title(key);
                 shell::clean_window(&name);
-                shell::make_noactivate(&name);
+                if !matches!(key, "todo" | "note") {
+                    shell::make_noactivate(&name);
+                }
                 crate::ui::show_when_ready(&ctx);
                 let d = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let Some(p) = d.palette else { return };
@@ -162,6 +179,9 @@ impl Board {
                         }
                         "weather" => weather(ui, &p, r, d.weather.as_ref()),
                         "calendar" => calendar(ui, &p, r),
+                        "glance" => glance(ui, &p, r, &d),
+                        "todo" => todo(ui, &p, r, &mut pad.lock().unwrap_or_else(|e| e.into_inner())),
+                        "note" => note(ui, &p, r, &mut pad.lock().unwrap_or_else(|e| e.into_inner())),
                         "system" => vitals(ui, &p, r, &d),
                         _ => {
                             for c in music(ui, &p, r, &d) {
@@ -195,34 +215,37 @@ fn keep_in(at: Pos2, size: Vec2, (sw, sh): (f32, f32)) -> Pos2 {
 }
 
 /// The default spot: a two-column board in the top-right corner, without
-/// holes for the widgets that are off.
-fn home(key: &str, on: &[String], (sw, _): (f32, f32)) -> Pos2 {
-    let mut col = 0;
-    let mut y = 28.0;
-    let left = sw - 388.0 - 28.0;
+/// holes for the widgets that are off. What doesn't fit under it starts a
+/// second board to the left.
+fn home(key: &str, on: &[String], (sw, sh): (f32, f32)) -> Pos2 {
+    const SMALL: f32 = 188.0;
+    const WIDE: f32 = 388.0;
     let shown: Vec<_> = ALL.iter().filter(|w| on.iter().any(|k| k == w.0)).collect();
-    // An odd small widget sits against the screen's edge.
-    let small = shown.iter().filter(|w| w.3.x < 200.0).count();
-    for (i, (k, _, _, size)) in shown.iter().enumerate() {
-        if size.x > 200.0 {
-            if col == 1 {
-                y += 188.0 + GAP;
-            }
-            if *k == key {
-                return Pos2::new(left, y);
-            }
-            y += size.y + GAP;
+    let small: Vec<&str> = shown.iter().filter(|w| w.3.x < 200.0).map(|w| w.0).collect();
+    let (mut left, mut y, mut col) = (sw - WIDE - 28.0, 28.0, 0);
+    for (k, _, _, size) in &shown {
+        let wide = size.x > 200.0;
+        if wide && col == 1 {
+            y += SMALL + GAP;
             col = 0;
-            continue;
         }
-        let alone = small % 2 == 1 && i + 1 == small;
+        if col == 0 && y > 28.0 && y + size.y > sh - GAP {
+            left -= WIDE + GAP;
+            y = 28.0;
+        }
         if *k == key {
-            return Pos2::new(if col == 1 || alone { left + 188.0 + GAP } else { left }, y);
+            // An odd small widget sits against the screen's edge.
+            let alone = small.len() % 2 == 1 && small.last() == Some(k);
+            return Pos2::new(if col == 1 || alone { left + SMALL + GAP } else { left }, y);
         }
-        if col == 1 {
-            y += 188.0 + GAP;
+        if wide {
+            y += size.y + GAP;
+        } else {
+            if col == 1 {
+                y += SMALL + GAP;
+            }
+            col = 1 - col;
         }
-        col = 1 - col;
     }
     Pos2::new(left, y)
 }
@@ -504,6 +527,7 @@ fn calendar(ui: &egui::Ui, p: &Palette, r: Rect) {
     let cw = (r.width() - 20.0) / 7.0;
     let top = r.top() + 56.0;
     let rh = (r.bottom() - 10.0 - top) / rows;
+    let marked = crate::agenda::month(y, m);
     for (k, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
         let ink = if k == 0 || k == 6 { p.primary } else { p.on_variant };
         painter.text(Pos2::new(r.left() + 10.0 + cw * (k as f32 + 0.5), r.top() + 47.0), Align2::CENTER_CENTER, *l, medium(10.5), ink);
@@ -522,6 +546,17 @@ fn calendar(ui: &egui::Ui, p: &Palette, r: Rect) {
             p.on_surface
         };
         painter.text(c, Align2::CENTER_CENTER, d.to_string(), if d == today { bold(12.0) } else { medium(12.0) }, ink);
+        // A dot for a day with something on it; hovering names it.
+        let titles: Vec<&str> = marked.iter().filter(|e| e.0 == d).map(|e| e.1.as_str()).collect();
+        if !titles.is_empty() {
+            painter.circle_filled(c + Vec2::new(0.0, (rh * 0.5).min(9.5)), 1.6, if d == today { p.on_primary } else if d < today { p.outline } else { p.tertiary });
+            let cell = Rect::from_center_size(c, Vec2::new(cw, rh));
+            let shown = titles.iter().take(5).copied().collect::<Vec<_>>().join("\n");
+            let more = titles.len().saturating_sub(5);
+            let tip = if more > 0 { format!("{shown}\n+{more} more") } else { shown };
+            // Sense::hover leaves drags to the card underneath.
+            ui.interact(cell, Id::new(("cal-day", d)), Sense::hover()).on_hover_text(tip);
+        }
     }
 }
 
@@ -606,6 +641,166 @@ fn music(ui: &mut egui::Ui, p: &Palette, r: Rect, d: &Data) -> Vec<Cmd> {
     out
 }
 
+/// "Wed, 23 Dec · 24° · in 20 min  Call home", like a Pixel's home screen.
+fn glance(ui: &egui::Ui, p: &Palette, r: Rect, d: &Data) {
+    let painter = ui.painter();
+    painter.rect_filled(r, CornerRadius::same((r.height() / 2.0) as u8), p.container);
+    let y = r.center().y;
+    let (yy, mo, dd) = live::today();
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][live::weekday(yy, mo, dd) as usize % 7];
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(mo as usize + 11) % 12];
+    let dot = |x: f32| {
+        painter.circle_filled(Pos2::new(x, y), 2.0, p.outline);
+    };
+    let mut x = r.left() + 20.0;
+    x = painter.text(Pos2::new(x, y), Align2::LEFT_CENTER, format!("{day}, {dd} {month}"), bold(16.0), p.on_surface).right();
+    if let Some(w) = &d.weather {
+        dot(x + 10.0);
+        crate::island::weather_icon(painter, Pos2::new(x + 30.0, y), 11.0, w.code, p);
+        x = painter.text(Pos2::new(x + 44.0, y), Align2::LEFT_CENTER, format!("{}°", w.temp), medium(15.0), p.on_surface).right();
+    }
+    let end = r.right() - 18.0;
+    let rest = match (&d.next, &d.weather) {
+        (Some((when, what)), _) => {
+            dot(x + 10.0);
+            let at = painter.text(Pos2::new(x + 20.0, y), Align2::LEFT_CENTER, when, bold(13.5), p.primary).right();
+            x = at + 6.0;
+            Some(what.as_str())
+        }
+        (None, Some(w)) => {
+            dot(x + 10.0);
+            x += 20.0;
+            Some(w.desc.as_str())
+        }
+        _ => None,
+    };
+    if let Some(rest) = rest
+        && end - x > 24.0
+    {
+        fit(painter, Pos2::new(x, y), Align2::LEFT_CENTER, rest, medium(13.5), p.on_variant, end - x);
+    }
+}
+
+/// A frameless field that takes its colours from the card it sits on.
+fn field<'a>(value: &'a mut String, hint: &str, ink: Color32) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(value)
+        .frame(egui::Frame::NONE)
+        .font(text(13.0))
+        .text_color(ink)
+        .hint_text(egui::RichText::new(hint).color(ink.gamma_multiply(0.7)))
+}
+
+/// The list, a box to tick on each line, and a field to add to it.
+fn todo(ui: &mut egui::Ui, p: &Palette, r: Rect, pad: &mut Pad) {
+    ui.painter().rect_filled(r, CornerRadius::same(36), p.container);
+    ui.painter().text(r.left_top() + Vec2::new(20.0, 25.0), Align2::LEFT_CENTER, "To-do", bold(16.0), p.on_surface);
+    let mut changed = false;
+    let finished = pad.todos.len() - pad.open();
+    let corner = Pos2::new(r.right() - 20.0, r.top() + 25.0);
+    if finished > 0 {
+        let hit = Rect::from_min_max(corner + Vec2::new(-44.0, -12.0), corner + Vec2::new(4.0, 12.0));
+        let resp = ui.interact(hit, Id::new("todo-clear"), Sense::click()).on_hover_text("Remove the ticked tasks");
+        let ink = if resp.hovered() { p.on_surface } else { p.primary };
+        ui.painter().text(corner, Align2::RIGHT_CENTER, "Clear", medium(12.5), ink);
+        if resp.clicked() {
+            pad.todos.retain(|t| !t.done);
+            changed = true;
+        }
+    } else if pad.open() > 0 {
+        ui.painter().text(corner, Align2::RIGHT_CENTER, format!("{} left", pad.open()), medium(12.0), p.on_variant);
+    }
+
+    let entry = Rect::from_min_max(Pos2::new(r.left() + 12.0, r.bottom() - 44.0), Pos2::new(r.right() - 12.0, r.bottom() - 12.0));
+    let list = Rect::from_min_max(Pos2::new(r.left() + 10.0, r.top() + 44.0), Pos2::new(r.right() - 10.0, entry.top() - 4.0));
+    if pad.todos.is_empty() {
+        ui.painter().text(list.center(), Align2::CENTER_CENTER, "Nothing to do", text(13.0), p.on_variant);
+    }
+    let mut remove = None;
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(list));
+    egui::ScrollArea::vertical().id_salt("todo-list").auto_shrink([false, false]).show(&mut inner, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, t) in pad.todos.iter_mut().enumerate() {
+            let (row, resp) = ui.allocate_exact_size(Vec2::new(list.width(), 27.0), Sense::click());
+            let over = ui.rect_contains_pointer(row);
+            if over {
+                ui.painter().rect_filled(row, CornerRadius::same(10), p.container_high);
+            }
+            let c = Pos2::new(row.left() + 14.0, row.center().y);
+            if t.done {
+                ui.painter().circle_filled(c, 8.0, p.primary);
+                ui.painter().text(c, Align2::CENTER_CENTER, "\u{E73E}", icon(10.0), p.on_primary);
+            } else {
+                ui.painter().circle_stroke(c, 7.0, Stroke::new(1.6, p.outline));
+            }
+            let x = row.left() + 29.0;
+            let width = row.right() - x - if over { 26.0 } else { 6.0 };
+            let ink = if t.done { p.on_variant } else { p.on_surface };
+            let mut job = egui::text::LayoutJob::single_section(
+                t.text.clone(),
+                egui::TextFormat { font_id: text(13.0), color: ink, strikethrough: if t.done { Stroke::new(1.0, ink) } else { Stroke::NONE }, ..Default::default() },
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(Pos2::new(x, row.center().y - galley.size().y / 2.0), galley, ink);
+            let mut ticked = resp.clicked();
+            if over {
+                let cross = Rect::from_center_size(Pos2::new(row.right() - 13.0, row.center().y), Vec2::splat(22.0));
+                let gone = ui.interact(cross, Id::new(("todo-x", i)), Sense::click());
+                ui.painter().text(cross.center(), Align2::CENTER_CENTER, "\u{E711}", icon(10.0), if gone.hovered() { p.error } else { p.on_variant });
+                if gone.clicked() {
+                    remove = Some(i);
+                    ticked = false;
+                }
+            }
+            if ticked {
+                t.done = !t.done;
+                changed = true;
+            }
+        }
+    });
+    if let Some(i) = remove {
+        pad.todos.remove(i);
+        changed = true;
+    }
+
+    ui.painter().rect_filled(entry, CornerRadius::same(16), p.container_highest);
+    let id = Id::new("todo-new");
+    let mut typed: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let resp = ui.put(entry.shrink2(Vec2::new(12.0, 6.0)), field(&mut typed, "Add a task", p.on_surface).id(id));
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if pad.add(&typed) {
+            typed.clear();
+            changed = true;
+        }
+        resp.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, typed));
+    if changed {
+        pad.save();
+    }
+}
+
+/// A square of paper to type on.
+fn note(ui: &mut egui::Ui, p: &Palette, r: Rect, pad: &mut Pad) {
+    ui.painter().rect_filled(r, CornerRadius::same(36), p.secondary_container);
+    let ink = p.on_secondary_container;
+    ui.painter().text(r.left_top() + Vec2::new(20.0, 25.0), Align2::LEFT_CENTER, "Note", bold(16.0), ink);
+    let page = Rect::from_min_max(Pos2::new(r.left() + 16.0, r.top() + 42.0), Pos2::new(r.right() - 14.0, r.bottom() - 16.0));
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(page));
+    egui::ScrollArea::vertical().id_salt("note-page").auto_shrink([false, false]).show(&mut inner, |ui| {
+        let edit = egui::TextEdit::multiline(&mut pad.note)
+            .frame(egui::Frame::NONE)
+            .font(text(14.0))
+            .text_color(ink)
+            .hint_text(egui::RichText::new("Jot something down").color(ink.gamma_multiply(0.7)))
+            .desired_width(f32::INFINITY)
+            .min_size(page.size());
+        if ui.add(edit).changed() {
+            pad.save();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,11 +827,11 @@ mod tests {
     #[test]
     fn default_board_has_no_overlaps_or_holes() {
         let screen = (1536.0, 864.0);
-        for mask in 1u32..32 {
+        for mask in 1u32..(1 << ALL.len()) {
             let on: Vec<String> = ALL.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, w)| w.0.to_owned()).collect();
             let rects: Vec<Rect> = ALL.iter().filter(|w| on.iter().any(|k| k == w.0)).map(|w| Rect::from_min_size(home(w.0, &on, screen), w.3)).collect();
             for (i, a) in rects.iter().enumerate() {
-                assert!(a.right() <= screen.0 && a.bottom() <= screen.1, "{on:?}");
+                assert!(a.left() >= 0.0 && a.right() <= screen.0 && a.bottom() <= screen.1, "{on:?}");
                 for b in &rects[i + 1..] {
                     assert!(!a.shrink(1.0).intersects(b.shrink(1.0)), "{on:?} {a:?} {b:?}");
                 }

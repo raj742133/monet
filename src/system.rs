@@ -167,7 +167,14 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
                     }
                 }
             }
-            Ok(Cmd::Volume(v)) => {
+            Ok(Cmd::Volume(mut v)) => {
+                // Held keys and dragging: only the latest level matters.
+                while let Ok(c) = rx.try_recv() {
+                    match c {
+                        Cmd::Volume(next) => v = next,
+                        other => pending.push_back(other),
+                    }
+                }
                 if let Some(c) = &vol {
                     // SAFETY: live COM object.
                     unsafe {
@@ -211,8 +218,9 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<State>>, wake: impl Fn() + 
         if ticks % 20 == 0 || (radios.is_empty() && ticks % 4 == 0) {
             radios = self::radios();
         }
+        // Every tick: the brightness keys should show in the island at once.
+        brightness = brightness::read().or(brightness);
         if ticks % 5 == 0 {
-            brightness = brightness::read().or(brightness);
             // Display changes reset the gamma ramp: keep the tint applied.
             if EYE_COMFORT.load(std::sync::atomic::Ordering::Acquire) {
                 apply_eye_comfort(true);
@@ -390,7 +398,7 @@ mod brightness {
             use std::sync::atomic::{AtomicU32, Ordering};
             static CALLS: AtomicU32 = AtomicU32::new(0);
             let n = CALLS.fetch_add(1, Ordering::Relaxed);
-            if n == u32::MAX || n % 12 != 0 {
+            if n == u32::MAX || n % 60 != 0 {
                 return None;
             }
             let r = wmi_read();

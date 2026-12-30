@@ -2,6 +2,10 @@
 //!
 //! - Win tapped alone opens Monet's launcher (Windows' Start menu and search never see it).
 //! - Win+S opens the launcher; Win+N and Win+A open the notification shade.
+//! - The volume keys are Monet's, so the island shows the level instead of
+//!   Windows' own pop-up.
+//! - Alt+Tab is Monet's switcher (Shift and the arrows move, Esc gives up).
+//!   Windows keeps its own over a full-screen game, or while Monet is stuck.
 //! - Every other Win+key shortcut (Win+E, Win+D, Win+Shift+S, ...) still reaches Windows.
 //!
 //! The hook runs in a helper process (`monet --hook <pid>`): Windows does not
@@ -17,7 +21,7 @@
 use std::{
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering},
     },
     thread,
 };
@@ -38,6 +42,13 @@ pub const TEST: usize = 0x4D4F_4E54;
 
 pub const LAUNCHER: u8 = 1;
 pub const PANEL: u8 = 2;
+const VOLUME_UP: u8 = 4;
+const VOLUME_DOWN: u8 = 8;
+const MUTE: u8 = 16;
+const SWITCH_NEXT: u8 = 32;
+const SWITCH_PREV: u8 = 33;
+const SWITCH_PICK: u8 = 34;
+const SWITCH_DROP: u8 = 35;
 
 static ACTIONS: AtomicU8 = AtomicU8::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
@@ -46,6 +57,19 @@ static COMBO: AtomicBool = AtomicBool::new(false);
 static WIN_VK: AtomicU32 = AtomicU32::new(0);
 static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// Volume key presses and mute toggles not yet applied.
+static STEPS: AtomicI32 = AtomicI32::new(0);
+static MUTES: AtomicU8 = AtomicU8::new(0);
+static MUTE_HELD: AtomicBool = AtomicBool::new(false);
+/// In the hook: an Alt+Tab is under way, and which of its keys are held.
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+static SWITCH_HELD: AtomicU8 = AtomicU8::new(0);
+/// In the hook: Alt+Tab is Windows' for now.
+static LEAVE_ALT_TAB: AtomicBool = AtomicBool::new(false);
+/// In Monet: what `take_switch` has not collected yet.
+static PRESSES: AtomicU32 = AtomicU32::new(0);
+static TURNS: AtomicI32 = AtomicI32::new(0);
+static END: AtomicU8 = AtomicU8::new(0);
 pub static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DEBUG: AtomicBool = AtomicBool::new(false);
@@ -61,6 +85,51 @@ pub fn take() -> u8 {
     ACTIONS.swap(0, Ordering::AcqRel)
 }
 
+/// Volume presses since the last call (up minus down), and whether mute flipped.
+pub fn take_volume() -> (i32, bool) {
+    (STEPS.swap(0, Ordering::AcqRel), MUTES.swap(0, Ordering::AcqRel) & 1 == 1)
+}
+
+/// What Alt+Tab did since the last call.
+#[derive(Default, Debug, PartialEq)]
+pub struct Switch {
+    pub presses: u32,
+    /// Places to move along (negative with Shift).
+    pub turns: i32,
+    /// Alt was let go (`Some(true)`) or Esc pressed (`Some(false)`).
+    pub end: Option<bool>,
+}
+
+pub fn take_switch() -> Switch {
+    let end = END.swap(0, Ordering::AcqRel);
+    Switch { presses: PRESSES.swap(0, Ordering::AcqRel), turns: TURNS.swap(0, Ordering::AcqRel), end: (end != 0).then_some(end == 1) }
+}
+
+/// Notes an action for `take` / `take_volume` / `take_switch`. Volume presses are counted, so
+/// a held key does not collapse into one step.
+fn record(action: u8) {
+    match action {
+        VOLUME_UP => {
+            STEPS.fetch_add(1, Ordering::AcqRel);
+        }
+        VOLUME_DOWN => {
+            STEPS.fetch_sub(1, Ordering::AcqRel);
+        }
+        MUTE => {
+            MUTES.fetch_add(1, Ordering::AcqRel);
+        }
+        SWITCH_NEXT | SWITCH_PREV => {
+            PRESSES.fetch_add(1, Ordering::AcqRel);
+            TURNS.fetch_add(if action == SWITCH_NEXT { 1 } else { -1 }, Ordering::AcqRel);
+        }
+        SWITCH_PICK => END.store(1, Ordering::Release),
+        SWITCH_DROP => END.store(2, Ordering::Release),
+        other => {
+            ACTIONS.fetch_or(other & (LAUNCHER | PANEL), Ordering::AcqRel);
+        }
+    }
+}
+
 static OUT: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<u8>>> = OnceLock::new();
 
 fn fire(action: u8) {
@@ -71,7 +140,7 @@ fn fire(action: u8) {
         }
         return;
     }
-    ACTIONS.fetch_or(action, Ordering::AcqRel);
+    record(action);
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
     }
@@ -144,6 +213,27 @@ fn handle(vk: u32, msg: u32) -> bool {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    // Volume mute, down and up (VK_VOLUME_*).
+    if (0xAD..=0xAF).contains(&vk) {
+        if down {
+            if WIN_DOWN.load(Ordering::Acquire) {
+                COMBO.store(true, Ordering::Release);
+            }
+            match vk {
+                0xAF => fire(VOLUME_UP),
+                0xAE => fire(VOLUME_DOWN),
+                // Holding the mute key must not flip it back and forth.
+                _ if !MUTE_HELD.swap(true, Ordering::AcqRel) => fire(MUTE),
+                _ => {}
+            }
+        } else if up && vk == 0xAD {
+            MUTE_HELD.store(false, Ordering::Release);
+        }
+        return down || up;
+    }
+    if let Some(swallow) = switcher_key(vk, msg) {
+        return swallow;
+    }
     if is_win {
         if down {
             if !WIN_DOWN.swap(true, Ordering::AcqRel) {
@@ -199,6 +289,80 @@ fn handle(vk: u32, msg: u32) -> bool {
     false
 }
 
+#[cfg(not(test))]
+fn shift_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    // SAFETY: plain call.
+    unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 }
+}
+
+#[cfg(test)]
+fn shift_down() -> bool {
+    tests::SHIFT.load(Ordering::Acquire)
+}
+
+/// Alt+Tab. With Alt held Windows sends Tab as a system key; with Ctrl held
+/// too it does not, so Ctrl+Alt+Tab stays Windows'. `None`: not the switcher's.
+fn switcher_key(vk: u32, msg: u32) -> Option<bool> {
+    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let bit: u8 = match vk {
+        0x09 => 1, // Tab
+        0x1B => 2, // Esc
+        0x25 => 4, // Left
+        0x27 => 8, // Right
+        0x12 | 0xA4 | 0xA5 => {
+            // Alt itself always reaches Windows, or it would stay held there.
+            if !down && SWITCHING.swap(false, Ordering::AcqRel) {
+                fire(SWITCH_PICK);
+            }
+            return None;
+        }
+        _ => return None,
+    };
+    if !down {
+        return (SWITCH_HELD.fetch_and(!bit, Ordering::AcqRel) & bit != 0).then_some(true);
+    }
+    if msg != WM_SYSKEYDOWN {
+        // No Alt: if a switch was under way, its release went unseen.
+        SWITCHING.store(false, Ordering::Release);
+        return None;
+    }
+    if WIN_DOWN.load(Ordering::Acquire) {
+        return None;
+    }
+    let switching = SWITCHING.load(Ordering::Acquire);
+    match vk {
+        0x09 => {
+            if !switching {
+                if LEAVE_ALT_TAB.load(Ordering::Acquire) {
+                    return None;
+                }
+                SWITCHING.store(true, Ordering::Release);
+                // A key between Alt's press and release keeps the release
+                // from opening the menu of the app in front.
+                send(&[key(0xE8, false), key(0xE8, true)]);
+            }
+            fire(if shift_down() { SWITCH_PREV } else { SWITCH_NEXT });
+        }
+        _ if !switching => return None,
+        0x1B => {
+            SWITCHING.store(false, Ordering::Release);
+            fire(SWITCH_DROP);
+        }
+        0x25 => fire(SWITCH_PREV),
+        _ => fire(SWITCH_NEXT),
+    }
+    SWITCH_HELD.fetch_or(bit, Ordering::AcqRel);
+    Some(true)
+}
+
+/// A full-screen game draws over every window, so its player needs Windows' switcher.
+fn full_screen_game() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    // SAFETY: plain call.
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
 /// In Monet: starts the helper process and turns its bytes into actions.
 /// Falls back to an in-process hook if the helper cannot start.
 pub fn start(ctx: egui::Context) {
@@ -214,6 +378,7 @@ pub fn start(ctx: egui::Context) {
             .ok()
     });
     let Some(mut child) = child else {
+        LEAVE_ALT_TAB.store(!crate::apps::load_config().alt_tab, Ordering::Release);
         let _ = thread::Builder::new().name("monet-hook".into()).spawn(|| hook_loop(None));
         return;
     };
@@ -226,7 +391,7 @@ pub fn start(ctx: egui::Context) {
                 break;
             }
             for &b in &buf[..n] {
-                ACTIONS.fetch_or(b & (LAUNCHER | PANEL), Ordering::AcqRel);
+                record(b);
             }
             if let Some(ctx) = CTX.get() {
                 ctx.request_repaint();
@@ -288,7 +453,14 @@ impl Watch {
     /// keyboard hook next door must never wait.
     fn run(pid: u32) {
         let mut watch = Self::new(pid);
+        let (mut wanted, mut rounds) = (true, 0u32);
         while watch.tick() {
+            // The setting is read from disk, so a change takes a few seconds.
+            if rounds % 3 == 0 {
+                wanted = crate::apps::load_config().alt_tab;
+            }
+            rounds = rounds.wrapping_add(1);
+            LEAVE_ALT_TAB.store(!wanted || watch.hung > 0 || full_screen_game(), Ordering::Release);
             thread::sleep(std::time::Duration::from_secs(1));
         }
         std::process::exit(0);
@@ -431,12 +603,21 @@ fn hook_loop(parent: Option<u32>) {
 mod tests {
     use super::*;
 
+    pub static SHIFT: AtomicBool = AtomicBool::new(false);
+
     fn reset() {
+        SHIFT.store(false, Ordering::Release);
+        SWITCHING.store(false, Ordering::Release);
+        SWITCH_HELD.store(0, Ordering::Release);
+        LEAVE_ALT_TAB.store(false, Ordering::Release);
+        take_switch();
         WIN_DOWN.store(false, Ordering::Release);
         WIN_SENT.store(false, Ordering::Release);
         COMBO.store(false, Ordering::Release);
         SWALLOWED.store(0, Ordering::Release);
         ACTIONS.store(0, Ordering::Release);
+        MUTE_HELD.store(false, Ordering::Release);
+        take_volume();
     }
 
     #[test]
@@ -469,6 +650,38 @@ mod tests {
         assert!(WIN_SENT.load(Ordering::Acquire));
         assert!(!handle(0x45, WM_KEYUP));
         assert!(handle(win, WM_KEYUP));
+        assert_eq!(take(), 0);
+        // Volume keys are swallowed and counted; a held mute key flips once.
+        reset();
+        assert!(handle(0xAF, WM_KEYDOWN) && handle(0xAF, WM_KEYDOWN) && handle(0xAF, WM_KEYDOWN));
+        assert!(handle(0xAE, WM_KEYDOWN));
+        assert!(handle(0xAD, WM_KEYDOWN) && handle(0xAD, WM_KEYDOWN) && handle(0xAD, WM_KEYUP));
+        assert_eq!(take_volume(), (2, true));
+        assert_eq!(take_volume(), (0, false));
+        assert_eq!(take(), 0);
+        // Alt+Tab: Tab is swallowed and counted, Alt is not, its release picks.
+        let (tab, alt, esc) = (0x09, 0xA4, 0x1B);
+        reset();
+        assert!(!handle(alt, WM_SYSKEYDOWN));
+        assert!(handle(tab, WM_SYSKEYDOWN) && handle(tab, WM_SYSKEYUP));
+        assert!(handle(tab, WM_SYSKEYDOWN) && handle(tab, WM_SYSKEYUP));
+        SHIFT.store(true, Ordering::Release);
+        assert!(handle(tab, WM_SYSKEYDOWN) && handle(tab, WM_SYSKEYUP));
+        assert_eq!(take_switch(), Switch { presses: 3, turns: 1, end: None });
+        assert!(!handle(alt, WM_KEYUP));
+        assert_eq!(take_switch(), Switch { presses: 0, turns: 0, end: Some(true) });
+        // Esc gives up; the Alt release after it picks nothing.
+        reset();
+        assert!(handle(tab, WM_SYSKEYDOWN) && handle(esc, WM_SYSKEYDOWN) && handle(esc, WM_SYSKEYUP));
+        assert!(!handle(alt, WM_KEYUP));
+        assert_eq!(take_switch().end, Some(false));
+        // Plain Tab, Ctrl+Alt+Tab and Alt+Esc are not ours.
+        reset();
+        assert!(!handle(tab, WM_KEYDOWN) && !handle(tab, WM_KEYUP) && !handle(esc, WM_SYSKEYDOWN));
+        // Left to Windows when asked, without swallowing the release.
+        LEAVE_ALT_TAB.store(true, Ordering::Release);
+        assert!(!handle(tab, WM_SYSKEYDOWN) && !handle(tab, WM_SYSKEYUP));
+        assert_eq!(take_switch(), Switch::default());
         assert_eq!(take(), 0);
         // A release without a press passes through and opens nothing.
         reset();

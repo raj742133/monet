@@ -169,6 +169,10 @@ pub enum Extra {
     Clip(String, String),
     /// A Monet command: title, what it does, Segoe glyph.
     Command(&'static str, Command, char),
+    /// A reminder about to be set: seconds from now and what it says.
+    Remind(u64, String),
+    /// A reminder already set; `None` is the line that says how to set one.
+    Pending(Option<crate::reminders::Reminder>),
 }
 
 /// What the launcher can do besides opening things.
@@ -257,6 +261,15 @@ pub fn suggestions(query: &str, mode: Mode, src: &Sources) -> Vec<Extra> {
         Mode::All => {
             if q.is_empty() {
                 return Vec::new();
+            }
+            if let Some(wish) = crate::reminders::parse(query, crate::reminders::day_secs()) {
+                return vec![Extra::Remind(wish.secs, wish.text)];
+            }
+            // "remind" alone lists what is set.
+            if q.starts_with("remind") {
+                let mut out: Vec<Extra> = crate::reminders::list().into_iter().map(|r| Extra::Pending(Some(r))).collect();
+                out.push(Extra::Pending(None));
+                return out;
             }
             // ";key" lists snippets.
             if let Some(key) = q.strip_prefix(';') {
@@ -354,6 +367,10 @@ pub fn extras(query: &str, recent: &[(String, PathBuf, std::time::SystemTime)]) 
         out.push(Extra::Link(format!("Open {q}"), url, '\u{E71B}'));
     }
     if let Some(v) = convert(q) {
+        out.push(Extra::Calc(q.to_owned(), v));
+        return out;
+    }
+    if let Some(v) = crate::currency::convert(q) {
         out.push(Extra::Calc(q.to_owned(), v));
         return out;
     }

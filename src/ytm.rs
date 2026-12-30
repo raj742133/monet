@@ -60,7 +60,7 @@ impl rustypipe::cache::CacheStorage for Protected {
     }
 }
 
-fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
+pub(crate) fn dpapi(input: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows::Win32::{
         Foundation::{HLOCAL, LocalFree},
         Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData},

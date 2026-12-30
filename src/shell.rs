@@ -16,6 +16,80 @@ pub fn screen_size() -> (f32, f32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN) as f32, GetSystemMetrics(SM_CYSCREEN) as f32) }
 }
 
+/// One monitor, in physical pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Screen {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Every monitor, the primary one first.
+pub fn screens() -> Vec<Screen> {
+    use windows::{
+        Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn add(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        // SAFETY: `out` is the vector below and `r` the monitor's rectangle,
+        // both alive for the whole enumeration.
+        unsafe {
+            let r = *r;
+            (*(out.0 as *mut Vec<Screen>)).push(Screen { left: r.left as f32, top: r.top as f32, width: (r.right - r.left) as f32, height: (r.bottom - r.top) as f32 });
+        }
+        true.into()
+    }
+    let mut out: Vec<Screen> = Vec::new();
+    // SAFETY: the callback only runs during the call, while `out` is alive.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut out as *mut _ as isize)) };
+    if out.is_empty() {
+        let (width, height) = screen_size();
+        out.push(Screen { left: 0.0, top: 0.0, width, height });
+    }
+    // The primary monitor is the one at the origin.
+    out.sort_by_key(|s| (s.left != 0.0 || s.top != 0.0, s.left as i32, s.top as i32));
+    // Test hook: MONET_SPLIT treats the halves of one monitor as two, to try
+    // the second dock without a second monitor.
+    if out.len() == 1 && std::env::var_os("MONET_SPLIT").is_some() {
+        let half = out[0].width / 2.0;
+        out[0].width = half;
+        out.push(Screen { left: half, ..out[0] });
+    }
+    out
+}
+
+/// With several monitors the front window says nothing about the others: what
+/// counts for a dock is the topmost app window on its own monitor. Whether
+/// that window reaches into the given rectangle (physical pixels).
+pub fn covered_on(at: &Screen, left: f32, top: f32, right: f32, bottom: f32) -> bool {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow, GetWindowRect, IsIconic},
+    };
+    // SAFETY: plain queries walking the z-order; handles that have gone stale
+    // only end the walk.
+    unsafe {
+        let mut next = GetTopWindow(None).ok();
+        while let Some(h) = next.filter(|h| !h.is_invalid()) {
+            let mut r = RECT::default();
+            if crate::apps::is_app_window(h) && !IsIconic(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+                let (l, t, rr, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+                // Maximised windows spill their invisible border onto the
+                // monitor next door: that does not put them there.
+                if l + 12.0 < at.left + at.width && rr - 12.0 > at.left && t + 12.0 < at.top + at.height && b - 12.0 > at.top {
+                    return l < right && rr > left && t < bottom && b > top;
+                }
+            }
+            next = GetWindow(h, GW_HWNDNEXT).ok();
+        }
+    }
+    false
+}
+
 /// Turns the Windows taskbar's auto-hide on or off.
 pub fn set_taskbar_autohide(on: bool) {
     // SAFETY: `data` is a local, correctly sized APPBARDATA.
@@ -312,7 +386,7 @@ pub fn start_pulse(wake: impl Fn() + Send + 'static) {
         Foundation::RECT,
         UI::{
             HiDpi::GetDpiForSystem,
-            WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CYSCREEN},
+            WindowsAndMessaging::{GetForegroundWindow, GetWindowRect},
         },
     };
     std::thread::spawn(move || {
@@ -323,15 +397,16 @@ pub fn start_pulse(wake: impl Fn() + Send + 'static) {
         loop {
             std::thread::sleep(Duration::from_millis(30));
             // SAFETY: plain queries; the rectangle is a live local.
-            let (h, scale, front, rect) = unsafe {
+            let (scale, front, rect) = unsafe {
                 let f = GetForegroundWindow();
                 let mut r = RECT::default();
                 let _ = GetWindowRect(f, &mut r);
-                (GetSystemMetrics(SM_CYSCREEN) as f32, GetDpiForSystem() as f32 / 96.0, f.0 as isize, r)
+                (GetDpiForSystem() as f32 / 96.0, f.0 as isize, r)
             };
             let at = cursor();
-            let near = |y: f32| y <= 56.0 * scale || y >= h - 150.0 * scale;
-            let moved = at != last.0 && (near(at.1) || near(last.0.1));
+            let all = screens();
+            let near = |(x, y): (f32, f32)| all.iter().any(|s| x >= s.left && x < s.left + s.width && y >= s.top && y < s.top + s.height && (y <= s.top + 56.0 * scale || y >= s.top + s.height - 150.0 * scale));
+            let moved = at != last.0 && (near(at) || near(last.0));
             if moved || front != last.1 || rect != last.2 {
                 until = Instant::now() + Duration::from_millis(900);
             }
@@ -374,17 +449,26 @@ pub fn make_noactivate(title: &str) -> bool {
 /// another app holds it (Windows refuses plain SetForegroundWindow then): the
 /// foreground thread's input is attached to ours for the switch.
 pub fn force_foreground(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a plain lookup by title.
+    let found = unsafe { FindWindowW(None, PCWSTR(t.as_ptr())) };
+    found.is_ok_and(|h| bring_forward(h.0 as isize))
+}
+
+/// The same for any window, restoring it first when it is minimized.
+pub fn bring_forward(hwnd: isize) -> bool {
     use windows::Win32::{
         System::Threading::{AttachThreadInput, GetCurrentThreadId},
         UI::{
             Input::KeyboardAndMouse::SetFocus,
-            WindowsAndMessaging::{BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
+            WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
         },
     };
-    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: plain Win32 calls; the thread input is detached again before returning.
+    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    // SAFETY: plain Win32 calls on a handle that may have gone stale; the
+    // thread input is detached again before returning.
     unsafe {
-        let Ok(h) = FindWindowW(None, PCWSTR(t.as_ptr())) else { return false };
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }

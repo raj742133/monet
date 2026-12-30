@@ -30,6 +30,8 @@ pub struct Values<'a> {
     pub clock_24h: bool,
     pub library: &'a library::State,
     pub widgets: &'a [String],
+    pub alt_tab: bool,
+    pub check_updates: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +50,8 @@ pub struct Out {
     pub windows_settings: bool,
     pub widgets: Option<Vec<String>>,
     pub tidy_widgets: bool,
+    pub alt_tab: Option<bool>,
+    pub check_updates: Option<bool>,
     pub tour: bool,
 }
 
@@ -210,6 +214,9 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 if toggle(ui, p, "Show seconds", "A second hand, or a running count, on the desktop clock.", v.clock_seconds) {
                     out.clock_seconds = Some(!v.clock_seconds);
                 }
+                ui.add_space(16.0);
+                section(ui, p, "Calendar");
+                calendar(ui, p);
             }
             4 => {
                 use library::Status;
@@ -259,6 +266,7 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                 for (keys, what) in [
                     ("Win", "Launcher and app search"),
                     ("Win + N", "Notification shade"),
+                    ("Alt + Tab", "Switch between windows"),
                     ("Win + Shift + S", "Screenshot (Windows)"),
                     ("; then a word", "Text snippets in the launcher"),
                     (":", "Emoji picker in the launcher"),
@@ -269,11 +277,22 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
                     ui.painter().text(row.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, keys, medium(13.5), p.primary);
                     ui.painter().text(row.left_center() + Vec2::new(190.0, 0.0), Align2::LEFT_CENTER, what, text(13.0), p.on_surface);
                 }
+                ui.add_space(12.0);
+                if toggle(ui, p, "Monet's Alt+Tab", "Large live previews. Off gives Alt+Tab back to Windows.", v.alt_tab) {
+                    out.alt_tab = Some(!v.alt_tab);
+                }
             }
             _ => {
                 ui.label(egui::RichText::new("Monet — a Material You shell for Windows: dock, dynamic island, shade and launcher, written in Rust.").font(text(13.5)).color(p.on_surface));
                 ui.add_space(10.0);
                 ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(text(12.5)).color(p.on_variant));
+                ui.add_space(16.0);
+                section(ui, p, "Updates");
+                updates(ui, p);
+                ui.add_space(8.0);
+                if toggle(ui, p, "Check for updates", "Monet asks GitHub twice a day whether there is a newer release.", v.check_updates) {
+                    out.check_updates = Some(!v.check_updates);
+                }
                 ui.add_space(16.0);
                 if button(ui, p, "Take the tour again", false) {
                     out.tour = true;
@@ -284,3 +303,95 @@ pub fn show(ui: &mut egui::Ui, p: &Palette, page: &mut u8, look: &mut crate::ui:
     out
 }
 
+
+/// The private calendar address: paste it once, and meetings show up in At a
+/// Glance and on the calendar widget.
+fn calendar(ui: &mut egui::Ui, p: &crate::theme::Palette) {
+    use crate::agenda::{self, State};
+    let note = |ui: &mut egui::Ui, t: &str, c| {
+        ui.label(egui::RichText::new(t).font(text(13.0)).color(c));
+        ui.add_space(10.0);
+    };
+    let state = agenda::state();
+    match &state {
+        State::Off => note(ui, "Show your meetings in At a Glance and on the calendar widget.", p.on_surface),
+        State::Loading => {
+            note(ui, "Reading your calendar\u{2026}", p.primary);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        State::Ready(1) => note(ui, "Connected. 1 event coming up.", p.on_surface),
+        State::Ready(n) => note(ui, &format!("Connected. {n} events coming up."), p.on_surface),
+        State::Failed(e) => note(ui, e, p.error),
+    }
+    if matches!(state, State::Ready(_) | State::Loading) {
+        ui.horizontal(|ui| {
+            if button(ui, p, "Refresh", false) {
+                agenda::refresh();
+            }
+            if button(ui, p, "Disconnect", false) {
+                agenda::disconnect();
+            }
+        });
+        return;
+    }
+    let id = Id::new("calendar-link");
+    let mut typed: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        let edit = egui::TextEdit::singleline(&mut typed)
+            .password(true)
+            .font(text(13.0))
+            .hint_text("Paste the secret iCal address")
+            .margin(egui::Margin::symmetric(14, 10))
+            .desired_width((ui.available_width() - 110.0).max(160.0));
+        let entered = ui.add(edit).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (button(ui, p, "Connect", true) || entered) && !typed.is_empty() && agenda::connect(&typed) {
+            typed.clear();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, typed));
+    if matches!(state, State::Failed(_)) && button(ui, p, "Forget the saved address", false) {
+        agenda::disconnect();
+    }
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new("In Google Calendar on the web: Settings, pick your calendar, Integrate calendar, then copy \"Secret address in iCal format\". Monet keeps it encrypted on this PC. Anyone who has it can read your calendar, so don't share it.").font(text(12.0)).color(p.on_variant));
+}
+
+/// What is known about newer releases, and the button that goes with it.
+fn updates(ui: &mut egui::Ui, p: &crate::theme::Palette) {
+    use crate::update::{self, State};
+    let note = |ui: &mut egui::Ui, t: &str, c| {
+        ui.label(egui::RichText::new(t).font(text(13.0)).color(c));
+        ui.add_space(10.0);
+    };
+    match update::state() {
+        State::Unknown => {
+            if button(ui, p, "Check now", false) {
+                update::check();
+            }
+        }
+        State::Checking => note(ui, "Asking GitHub\u{2026}", p.primary),
+        State::Current => {
+            note(ui, "You have the newest version.", p.on_surface);
+            if button(ui, p, "Check again", false) {
+                update::check();
+            }
+        }
+        State::Available(r) => {
+            note(ui, &format!("Monet {} is out.", r.version), p.on_surface);
+            if button(ui, p, "Update now", true) {
+                update::install();
+            }
+        }
+        State::Downloading(r, done) => note(ui, &format!("Downloading Monet {}\u{2026} {}%", r.version, (done * 100.0) as u32), p.primary),
+        State::Installing => note(ui, "Installing. Monet will close and come back.", p.primary),
+        State::Failed(e, release) => {
+            note(ui, &e, p.error);
+            if button(ui, p, "Try again", true) {
+                if release.is_some() { update::install() } else { update::check() }
+            }
+        }
+    }
+    if matches!(update::state(), State::Checking | State::Downloading(..)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+}

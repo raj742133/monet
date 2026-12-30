@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 
+mod agenda;
 mod helper;
 mod apps;
 mod autostart;
 mod capture;
 mod claude;
 mod clipboard;
+mod currency;
+mod update;
 mod downloads;
 mod emoji;
 mod hook;
@@ -18,7 +21,10 @@ mod mixer;
 mod live;
 mod media;
 mod motion;
+mod notes;
 mod preview;
+mod record;
+mod reminders;
 mod net;
 mod notifications;
 mod settings;
@@ -26,6 +32,7 @@ mod signin;
 mod shade;
 mod sheets;
 mod shell;
+mod switcher;
 mod system;
 mod theme;
 mod ui;

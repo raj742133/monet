@@ -1016,8 +1016,10 @@ pub const COMPACT_CLAUDE: f32 = 54.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Download { chromium: bool },
+    Record,
     Claude,
     Timer,
+    Reminder,
     Media,
 }
 

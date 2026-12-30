@@ -88,19 +88,19 @@ pub struct App {
     last_raise: Instant,
     autoplay: Option<String>,
     config_autohide: String,
-    dock_visible: bool,
-    dock_hover: bool,
-    dock_linger: Instant,
-    /// Whether the app in front reaches under the dock.
-    dock_covered: bool,
-    dock_clear_since: Option<Instant>,
+    /// One dock per monitor, in the order of `screens`.
+    docks: Vec<Dock>,
+    screens: Vec<shell::Screen>,
+    /// The dock the previews or the Downloads stack belong to, its monitor and
+    /// that monitor's pixels per point.
+    popup_home: (usize, shell::Screen, f32),
     /// Live window previews over the dock: the app's exe and the icon's x (points).
     preview: Option<(PathBuf, f32)>,
-    /// The icon the pointer rests on, and since when.
-    preview_rest: Option<(PathBuf, Instant)>,
     /// When the pointer was last over the icon or the previews.
     preview_seen: Instant,
     thumbs: crate::preview::Thumbs,
+    /// Alt+Tab.
+    switcher: crate::switcher::Switcher,
     /// Newest files in Downloads, for the dock's stack.
     downloads: Vec<crate::downloads::File>,
     downloads_read: Instant,
@@ -131,12 +131,13 @@ pub struct App {
     qs_expanded: bool,
     mix_apps: Vec<crate::mixer::App>,
     mix_read: Instant,
-    dock_passthrough: bool,
     panel_closed_at: Instant,
     corner_since: Option<Instant>,
     seen_notes: Option<std::collections::HashSet<u32>>,
     headsup: Option<(crate::notifications::Item, Instant)>,
     hud: Option<(u8, f32, Instant)>,
+    /// The volume just asked for (level, muted), until Windows reports it back.
+    vol_target: Option<(f32, bool, Instant)>,
     last_sys: Option<(f32, bool, Option<f32>, bool)>,
     started: Instant,
     usage: HashMap<String, u32>,
@@ -150,6 +151,9 @@ pub struct App {
     board: crate::widgets::Board,
     tour: Option<crate::welcome::Tour>,
     island_autohide: bool,
+    check_updates: bool,
+    alt_tab: bool,
+    update_skipped: String,
     island_x: f32,
     claude_activity: bool,
     island_theme: String,
@@ -190,6 +194,11 @@ enum Alert {
     TextCopied(u16),
     NoText,
     Awake(bool),
+    RecordFailed,
+}
+
+fn record_red(light: bool) -> Color32 {
+    if light { Color32::from_rgb(0xD9, 0x30, 0x25) } else { Color32::from_rgb(0xFF, 0x45, 0x3A) }
 }
 
 /// What the screen overlay does: pick a colour or read text.
@@ -210,6 +219,10 @@ struct Island {
     tab: crate::island::Tab,
     cal_offset: i32,
     timer: Option<crate::island::Timer>,
+    /// The reminder that has come due, and since when it has been asking.
+    ringing: Option<(crate::reminders::Reminder, Instant)>,
+    /// The new release being announced, and since when.
+    offer: Option<(String, Instant)>,
     tray: Vec<PathBuf>,
     alert: Option<(Alert, Instant)>,
     last_caps: bool,
@@ -258,6 +271,7 @@ impl App {
         watch_wallpaper(pending.clone(), ctx.clone());
         crate::hook::start(ctx.clone());
         shell::start_pulse(wake.clone());
+        crate::agenda::start(wake.clone());
         let dark = theme::is_dark_mode();
         theme::install_fonts(&ctx);
         theme::apply(&ctx, if dark { &base.1 } else { &base.0 }, dark);
@@ -302,6 +316,8 @@ impl App {
                 },
                 cal_offset: 0,
                 timer: None,
+                ringing: None,
+                offer: None,
                 tray: load_tray(),
                 alert: None,
                 last_caps: false,
@@ -313,19 +329,17 @@ impl App {
             last_raise: Instant::now() - Duration::from_secs(10),
             autoplay: None,
             config_autohide: apps::load_config().autohide,
-            dock_visible: true,
-            dock_hover: false,
-            dock_linger: Instant::now(),
-            dock_covered: false,
-            dock_clear_since: None,
             preview: None,
-            preview_rest: None,
             preview_seen: Instant::now(),
             thumbs: crate::preview::Thumbs::default(),
+            switcher: Default::default(),
             downloads: crate::downloads::recent(12),
             downloads_read: Instant::now(),
             stack_open: None,
             stack_x: 0.0,
+            docks: shell::screens().iter().map(|_| Dock { visible: true, ..Default::default() }).collect(),
+            popup_home: (0, shell::screens()[0], 1.0),
+            screens: shell::screens(),
             dl_watch: crate::downloads::Watch::default(),
             gone_notes: Default::default(),
             awake: false,
@@ -341,12 +355,12 @@ impl App {
             dl_polled: Instant::now(),
             dl_now: None,
             dl_done: None,
-            dock_passthrough: false,
             panel_closed_at: Instant::now() - Duration::from_secs(10),
             corner_since: None,
             seen_notes: None,
             headsup: None,
             hud: None,
+            vol_target: None,
             last_sys: None,
             started: Instant::now(),
             usage: load_usage(),
@@ -356,6 +370,9 @@ impl App {
             settings_win: std::env::var("MONET_SETTINGS_WIN").ok().map(|v| v.parse().unwrap_or(0)),
             settings_front: 20,
             island_autohide: apps::load_config().island_autohide,
+            check_updates: apps::load_config().check_updates,
+            alt_tab: apps::load_config().alt_tab,
+            update_skipped: apps::load_config().update_skipped,
             island_x: apps::load_config().island_x,
             claude_activity: apps::load_config().claude_activity,
             island_theme: apps::load_config().island_theme,
@@ -419,6 +436,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::record::finish();
         crate::hook::stop();
         crate::system::reset_display();
         if self.hide_taskbar {
@@ -432,7 +450,7 @@ impl eframe::App for App {
         // it when an app closes, then stays on top of the next one.
         shell::make_noactivate("Monet");
         shell::clean_window("Monet");
-        self.dock(ui);
+        self.dock(ui, 0);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -464,6 +482,19 @@ impl eframe::App for App {
         };
         self.dark = dark;
         theme::apply(ctx, &self.pal(), dark);
+        match crate::record::take_done() {
+            // A finished recording is offered the way a finished download is.
+            Some(Ok(path)) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.dl_done = Some((name, path, Instant::now()));
+                shell::chime();
+            }
+            Some(Err(e)) => {
+                debug_log(&format!("screen recording: {e}"));
+                self.island.alert = Some((Alert::RecordFailed, Instant::now()));
+            }
+            None => {}
+        }
         if self.dl_polled.elapsed() > Duration::from_millis(900) {
             let (now, done) = self.dl_watch.tick();
             self.dl_now = now;
@@ -484,7 +515,7 @@ impl eframe::App for App {
         }
         // The pulse thread wakes us for the pointer and window changes; while
         // something is open the pointer is followed everywhere.
-        let open = self.panel_open || self.launcher.open || self.island.expanded || self.preview.is_some() || self.stack_open.is_some() || self.hud.is_some() || self.corner_since.is_some();
+        let open = self.panel_open || self.launcher.open || self.island.expanded || self.preview.is_some() || self.stack_open.is_some() || self.hud.is_some() || self.corner_since.is_some() || self.switcher.is_open();
         ctx.request_repaint_after(Duration::from_millis(if open { 60 } else { 500 }));
 
         if shell::knocked() {
@@ -541,7 +572,8 @@ impl eframe::App for App {
         let (sw, _) = screen(ctx);
         let ppp = ctx.pixels_per_point().max(0.5);
         let (cx, cy) = shell::cursor();
-        if cx / ppp >= sw - 3.0 && cy / ppp <= 3.0 {
+        // Only the primary monitor's corner: others lie beyond it.
+        if cx / ppp >= sw - 3.0 && cx / ppp <= sw && cy >= 0.0 && cy / ppp <= 3.0 {
             let since = *self.corner_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_millis(150) && !self.panel_open {
                 self.panel_closed_at = Instant::now() - Duration::from_secs(10);
@@ -554,8 +586,11 @@ impl eframe::App for App {
             self.corner_since = None;
         }
         self.watch_notifications();
+        self.alt_tabbing(ctx);
+        self.volume_keys();
         self.watch_system();
         self.island(ctx);
+        self.side_docks(ctx);
         self.previews(ctx);
         self.stack(ctx);
         self.grab_screen(ctx);
@@ -655,21 +690,37 @@ pub fn show_when_ready(ctx: &egui::Context) {
 /// Whether a transient window is on screen yet. Entrances wait for this:
 /// making the window takes longer than the animation, which would be over
 /// before anyone saw it.
-fn on_screen(ctx: &egui::Context, window: &str) -> bool {
+pub(crate) fn on_screen(ctx: &egui::Context, window: &str) -> bool {
     let root = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
     ctx.data(|d| d.get_temp::<(u64, bool)>(Id::new(("shown", ViewportId::from_hash_of(window))))).is_some_and(|(at, shown)| shown && at + 2 >= root)
 }
 
 pub fn place(ctx: &egui::Context, key: &str, pos: Pos2, size: Option<Vec2>) {
     let id = Id::new(("place", key));
-    let new = (pos.x.round() as i32, pos.y.round() as i32, size.map(|s| (s.x.round() as i32, s.y.round() as i32)));
-    if ctx.data(|d| d.get_temp::<(i32, i32, Option<(i32, i32)>)>(id)) != Some(new) {
+    let scale = (ctx.pixels_per_point() * 100.0) as i32;
+    let new = (pos.x.round() as i32, pos.y.round() as i32, size.map(|s| (s.x.round() as i32, s.y.round() as i32)), scale);
+    if ctx.data(|d| d.get_temp::<(i32, i32, Option<(i32, i32)>, i32)>(id)) != Some(new) {
         ctx.data_mut(|d| d.insert_temp(id, new));
         if let Some(s) = size {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(s));
         }
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
     }
+}
+
+/// The show-and-hide state of one monitor's dock.
+#[derive(Default)]
+struct Dock {
+    visible: bool,
+    hover: bool,
+    linger: Option<Instant>,
+    /// Whether the app in front reaches under the dock.
+    covered: bool,
+    clear_since: Option<Instant>,
+    /// Whether clicks currently fall through its window.
+    passthrough: bool,
+    /// The icon the pointer rests on, and since when.
+    rest: Option<(PathBuf, Instant)>,
 }
 
 /// Screen size in egui points (the shell reports physical pixels).
@@ -684,7 +735,40 @@ fn pill(ui: &egui::Ui, rect: Rect, fill: Color32, radius: f32) {
 }
 
 impl App {
-    fn dock(&mut self, root: &mut egui::Ui) {
+    /// A dock for every other monitor, each in its own window.
+    fn side_docks(&mut self, ctx: &egui::Context) {
+        let screens = shell::screens();
+        if screens != self.screens {
+            self.docks = screens.iter().map(|_| Dock { visible: true, ..Default::default() }).collect();
+            self.screens = screens;
+            self.preview = None;
+            self.stack_open = None;
+            self.popup_home = (0, self.screens[0], ctx.pixels_per_point());
+        }
+        let ppp = ctx.pixels_per_point().max(0.5);
+        for k in 1..self.screens.len() {
+            let at = self.screens[k];
+            let builder = ViewportBuilder::default()
+                .with_title(format!("Monet dock {k}"))
+                .with_visible(false)
+                .with_decorations(false)
+                .with_transparent(std::env::var_os("MONET_OPAQUE").is_none())
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_resizable(false)
+                .with_inner_size([DOCK_MAX_W, DOCK_H])
+                .with_position([at.left / ppp, (at.top + at.height) / ppp - DOCK_H - 4.0]);
+            ctx.show_viewport_immediate(ViewportId::from_hash_of(("monet-dock", k)), builder, |vui, _| {
+                let title = format!("Monet dock {k}");
+                shell::make_noactivate(&title);
+                shell::clean_window(&title);
+                show_when_ready(vui.ctx());
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| self.dock(ui, k));
+            });
+        }
+    }
+
+    fn dock(&mut self, root: &mut egui::Ui, k: usize) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         let p = self.pal();
@@ -693,7 +777,16 @@ impl App {
         // pill (clock, radios, battery, notifications) that stands in for the
         // hidden taskbar's tray.
         let icons = n + 2;
-        let (sw, sh) = screen(ctx);
+        let Some(&at) = self.screens.get(k) else { return };
+        let mut d = std::mem::take(&mut self.docks[k]);
+        // The dock's windows share one egui memory: what animates or takes
+        // clicks is named after the window.
+        let vp = ctx.viewport_id();
+        let mine = self.popup_home.0 == k;
+        let ppp = ctx.pixels_per_point().max(0.5);
+        // Everything below is measured from this monitor's top-left corner.
+        let (sw, sh) = (at.width / ppp, at.height / ppp);
+        let origin = Vec2::new(at.left / ppp, at.top / ppp);
         // Everything in the bar that is not an icon slot.
         let fixed = 10.0 + DIVIDER_W + 8.0 + STATUS_W + 8.0;
         // Many apps: shrink every slot so the row still fits the screen.
@@ -702,62 +795,68 @@ impl App {
         let slot_w = SLOT * fit;
         let base = fixed + slot_w * icons as f32;
         let width = base + MAG_ROOM + 12.0;
-        let ppp = ctx.pixels_per_point().max(0.5);
         let bar_h = ICON + 22.0;
 
         // Where the bar sits on screen when shown (points).
-        let reach = if self.dock_hover { MAG_ROOM / 2.0 } else { 0.0 };
+        let reach = if d.hover { MAG_ROOM / 2.0 } else { 0.0 };
         let left = (sw - base) / 2.0 - reach;
         let right = (sw + base) / 2.0 + reach;
         let bottom = sh - 4.0 - 6.0;
         let top = bottom - bar_h;
         let (cx, cy) = shell::cursor();
-        let (cx, cy) = (cx / ppp, cy / ppp);
-        let shown = ctx.animate_value_with_time(Id::new("dock_shown"), if self.dock_visible { 1.0 } else { 0.0 }, 0.22);
-        let hovering = self.dock_hover;
+        let (cx, cy) = ((cx - at.left) / ppp, (cy - at.top) / ppp);
+        let shown = ctx.animate_value_with_time(Id::new(("dock_shown", vp)), if d.visible { 1.0 } else { 0.0 }, 0.22);
+        let hovering = d.hover;
         let band = if hovering { ICON * MAGNIFY + 30.0 } else { 0.0 };
         let over = shown > 0.6 && cx >= left && cx <= right && cy >= top - band && cy <= sh;
-        let at_edge = cy >= sh - 2.0 && cx >= left - 60.0 && cx <= right + 60.0;
+        let at_edge = cy >= sh - 2.0 && cy <= sh && cx >= left - 60.0 && cx <= right + 60.0;
         // Closing the shade or the launcher leaves focus nowhere for a moment;
         // the dock must not pop up in that gap, so "clear" has to last.
-        match shell::foreground_covers(left * ppp, top * ppp, right * ppp, bottom * ppp) {
+        let under = (at.left + left * ppp, at.top + top * ppp, at.left + right * ppp, at.top + bottom * ppp);
+        let front = if self.screens.len() > 1 {
+            Some(shell::covered_on(&at, under.0, under.1, under.2, under.3))
+        } else {
+            shell::foreground_covers(under.0, under.1, under.2, under.3)
+        };
+        match front {
             Some(true) => {
-                self.dock_covered = true;
-                self.dock_clear_since = None;
+                d.covered = true;
+                d.clear_since = None;
             }
             Some(false) => {
-                if self.dock_clear_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300) {
-                    self.dock_covered = false;
+                if d.clear_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300) {
+                    d.covered = false;
                 }
             }
-            None => self.dock_clear_since = None,
+            None => d.clear_since = None,
         }
-        let covered = self.dock_covered;
+        let covered = d.covered;
         let popup = egui::Popup::is_any_open(ctx);
-        let hands_on = over || at_edge || popup || self.preview.is_some() || self.stack_open.is_some();
-        let busy = hands_on || self.launcher.open;
+        let hands_on = over || at_edge || popup || mine && (self.preview.is_some() || self.stack_open.is_some());
+        // The shade and the launcher open on the primary monitor.
+        let busy = hands_on || k == 0 && self.launcher.open;
         if hands_on {
-            self.dock_linger = Instant::now();
+            d.linger = Some(Instant::now());
         }
-        let linger = self.dock_linger.elapsed() < Duration::from_millis(700);
-        self.dock_visible = match self.config_autohide.as_str() {
+        let linger = d.linger.is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+        d.visible = match self.config_autohide.as_str() {
             // The shade covers the right side down to the bottom: the dock
             // would sit on top of it.
-            _ if self.panel_open => false,
+            _ if self.panel_open && k == 0 => false,
             "never" => true,
             "always" => busy || linger,
             _ => !covered || busy || linger,
         };
-        self.dock_hover = over || popup;
+        d.hover = over || popup;
         if std::env::var_os("MONET_DEBUG").is_some() {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("monet-dock.log")) {
-                let _ = writeln!(f, "{:?} shown={shown:.2} visible={} covered={covered} over={over} edge={at_edge} cursor=({cx:.0},{cy:.0}) hook_calls={} ticks={}", Instant::now(), self.dock_visible, crate::hook::CALLS.load(std::sync::atomic::Ordering::Relaxed), crate::hook::TICKS.load(std::sync::atomic::Ordering::Relaxed));
+                let _ = writeln!(f, "{:?} shown={shown:.2} visible={} covered={covered} over={over} edge={at_edge} cursor=({cx:.0},{cy:.0}) hook_calls={} ticks={} dock={k}", Instant::now(), d.visible, crate::hook::CALLS.load(std::sync::atomic::Ordering::Relaxed), crate::hook::TICKS.load(std::sync::atomic::Ordering::Relaxed));
             }
         }
         // Near the dock, follow the pointer every frame so the click-through
         // region is current when a click lands.
-        if cy >= top - 140.0 && cx >= left - 80.0 && cx <= right + 80.0 {
+        if cy >= top - 140.0 && cy <= sh && cx >= left - 80.0 && cx <= right + 80.0 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         // Clicks fall through the dock window except on the bar itself.
@@ -767,8 +866,8 @@ impl App {
         if !passthrough {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        if passthrough != self.dock_passthrough {
-            self.dock_passthrough = passthrough;
+        if passthrough != d.passthrough {
+            d.passthrough = passthrough;
             ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(passthrough));
         }
 
@@ -777,7 +876,7 @@ impl App {
         // every frame showed stale frames around the dock).
         let y = sh - DOCK_H - 4.0;
         let drop = ((1.0 - ease) * (DOCK_H + 10.0)).round();
-        place(ctx, "dock", Pos2::new((sw - width) / 2.0, y - MENU_ROOM), Some(Vec2::new(width, DOCK_H + MENU_ROOM)));
+        place(ctx, &format!("dock{k}"), Pos2::new((sw - width) / 2.0, y - MENU_ROOM) + origin, Some(Vec2::new(width, DOCK_H + MENU_ROOM)));
 
         let mut activate: Option<usize> = None;
         let mut preview_open: Option<(PathBuf, f32)> = None;
@@ -789,7 +888,7 @@ impl App {
         {
             let ui = &mut *root;
             let area = ui.max_rect().translate(Vec2::new(0.0, drop));
-            let pointer = if self.dock_hover { ui.input(|i| i.pointer.hover_pos()) } else { None };
+            let pointer = if d.hover { ui.input(|i| i.pointer.hover_pos()) } else { None };
             // Magnified icons push their neighbours aside (as in macOS) and
             // the bar widens with them. Distances are taken from the resting
             // layout, so the growth does not feed back into itself.
@@ -799,7 +898,7 @@ impl App {
                 .map(|i| {
                     let at = start_x + (i as f32 + 0.5) * slot_w + gap_before(i);
                     let near = pointer.map_or(0.0, |pt| (1.0 - ((pt.x - at).abs() / (slot_w * 2.2))).max(0.0));
-                    crate::motion::spring(ctx, Id::new(("mag", i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST)
+                    crate::motion::spring(ctx, Id::new(("mag", vp, i)), 1.0 + MAGNIFY * near * near, crate::motion::FAST)
                 })
                 .collect();
             let widths: Vec<f32> = scales.iter().map(|s| slot_w * (1.0 + (s - 1.0) * 0.75)).collect();
@@ -839,8 +938,8 @@ impl App {
                     // The Downloads stack: the newest files fanned in a tile.
                     let size = ICON * scale * fit;
                     let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
-                    let resp = ui.interact(rect, Id::new("stack"), Sense::click());
-                    let on = self.stack_open.is_some();
+                    let resp = ui.interact(rect, Id::new(("stack", vp)), Sense::click());
+                    let on = mine && self.stack_open.is_some();
                     let tile = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.94));
                     ui.painter().rect_filled(tile, CornerRadius::same((size * 0.3) as u8), if on { p.primary } else if resp.hovered() { p.secondary_container } else { p.container_high });
                     let files: Vec<PathBuf> = self.downloads.iter().take(3).map(|f| f.path.clone()).collect();
@@ -869,7 +968,7 @@ impl App {
                 }
                 let size = ICON * scale * fit;
                 let rect = Rect::from_center_size(Pos2::new(cx, bar.bottom() - 12.0 - size / 2.0 - 2.0), Vec2::splat(size));
-                let id = Id::new(("slot", i));
+                let id = Id::new(("slot", vp, i));
                 let resp = ui.interact(rect, id, Sense::click());
                 if i == 0 {
                     // App drawer first: a tonal squircle with a grid of dots.
@@ -956,38 +1055,43 @@ impl App {
                     }
                 });
                 // Resting on a running app opens its window previews.
-                let previewing = self.preview.as_ref().is_some_and(|(x, _)| x == &entry.exe);
+                let previewing = mine && self.preview.as_ref().is_some_and(|(x, _)| x == &entry.exe);
                 if resp.hovered() && !entry.windows.is_empty() {
                     let screen_x = (sw - width) / 2.0 + rect.center().x;
-                    match &self.preview_rest {
+                    match &d.rest {
                         Some((x, t)) if x == &entry.exe => {
                             if !previewing && (t.elapsed() > Duration::from_millis(450) || self.preview.is_some()) {
                                 preview_open = Some((entry.exe.clone(), screen_x));
                             }
                         }
-                        _ => self.preview_rest = Some((entry.exe.clone(), Instant::now())),
+                        _ => d.rest = Some((entry.exe.clone(), Instant::now())),
                     }
                     ctx.request_repaint_after(Duration::from_millis(50));
-                } else if self.preview_rest.as_ref().is_some_and(|(x, _)| x == &entry.exe) && !resp.hovered() {
-                    self.preview_rest = None;
+                } else if d.rest.as_ref().is_some_and(|(x, _)| x == &entry.exe) && !resp.hovered() {
+                    d.rest = None;
                 }
                 if resp.hovered() && previewing {
                     self.preview_seen = Instant::now();
                 }
                 let label = if entry.windows.len() > 1 { format!("{}  ·  {} windows", entry.name, entry.windows.len()) } else { entry.name.clone() };
-                tooltip(ui, &p, resp.id, rect, resp.hovered() && !previewing && self.preview.is_none(), &label);
+                tooltip(ui, &p, resp.id, rect, resp.hovered() && !previewing && !(mine && self.preview.is_some()), &label);
             }
         }
         if stack_toggle {
-            self.stack_open = if self.stack_open.is_some() { None } else { Some((Instant::now(), false)) };
+            self.stack_open = if mine && self.stack_open.is_some() { None } else { Some((Instant::now(), false)) };
+            self.popup_home = (k, at, ppp);
             self.downloads = crate::downloads::recent(12);
             self.preview = None;
         }
         // A context menu replaces the window previews.
         if egui::Popup::is_any_open(ctx) {
             self.preview = None;
-            self.preview_rest = None;
+            d.rest = None;
         } else if let Some(pv) = preview_open {
+            if self.popup_home.0 != k {
+                self.stack_open = None;
+                self.popup_home = (k, at, ppp);
+            }
             self.preview = Some(pv);
             self.preview_seen = Instant::now();
         }
@@ -1011,6 +1115,7 @@ impl App {
         if drawer {
             self.toggle_launcher();
         }
+        self.docks[k] = d;
     }
 
     /// Rebuilds the palettes after the wallpaper or the look changed.
@@ -1114,15 +1219,72 @@ impl App {
             self.island.last_caps = stats.caps;
             self.island.caps_seen = true;
         }
-        let alert = self.island.alert.filter(|(a, at)| at.elapsed() < Duration::from_millis(if *a == Alert::TimerDone { 6000 } else { 1400 })).map(|a| a.0);
+        // A reminder that has come due chimes, then stays until it is answered.
+        let next = crate::reminders::next();
+        match &next {
+            Some(r) if r.due() => {
+                if self.island.ringing.as_ref().is_none_or(|(x, _)| x != r) {
+                    self.island.ringing = Some((r.clone(), Instant::now()));
+                    shell::chime();
+                }
+            }
+            _ => self.island.ringing = None,
+        }
+        // Ten minutes unanswered and it gives up.
+        if let Some((r, at)) = &self.island.ringing
+            && at.elapsed() > Duration::from_secs(600)
+        {
+            crate::reminders::remove(r);
+            self.island.ringing = None;
+        }
+        // A new release is announced for half a minute; Settings keeps the
+        // button after that. A download stays up until it is done.
+        if self.check_updates {
+            crate::update::tick(self.started);
+        }
+        let news = crate::update::state();
+        let news_of = match &news {
+            crate::update::State::Available(r) | crate::update::State::Downloading(r, _) => Some(r.version.clone()),
+            crate::update::State::Failed(_, Some(r)) => Some(r.version.clone()),
+            crate::update::State::Installing => self.island.offer.as_ref().map(|o| o.0.clone()),
+            _ => None,
+        };
+        match &news_of {
+            Some(v) if *v != self.update_skipped => {
+                if self.island.offer.as_ref().is_none_or(|o| o.0 != *v) {
+                    self.island.offer = Some((v.clone(), Instant::now()));
+                }
+            }
+            _ => self.island.offer = None,
+        }
+        let alert = self.island.alert.filter(|(a, at)| at.elapsed() < Duration::from_millis(if matches!(a, Alert::TimerDone | Alert::RecordFailed) { 6000 } else { 1400 })).map(|a| a.0);
         if alert.is_none() {
             self.island.alert = None;
         }
         let expanded = self.island.expanded;
-        let heads = if expanded { None } else { self.headsup.as_ref().map(|h| h.0.clone()) };
-        let hud = if expanded || heads.is_some() || self.panel_open { None } else { self.hud };
+        let hud = if expanded || self.panel_open { None } else { self.hud };
+        let due = if expanded || hud.is_some() { None } else { self.island.ringing.as_ref().map(|r| r.0.clone()) };
+        let heads = if expanded || hud.is_some() || due.is_some() { None } else { self.headsup.as_ref().map(|h| h.0.clone()) };
         let heads_icon = heads.as_ref().and_then(|it| self.app_icon(ctx, &it.app));
+        // Once Update has been clicked, the card stays to say how it went.
+        let busy = matches!(news, crate::update::State::Downloading(..) | crate::update::State::Installing | crate::update::State::Failed(_, Some(_)));
+        let offer = if expanded || hud.is_some() || due.is_some() || heads.is_some() {
+            None
+        } else {
+            self.island.offer.as_ref().filter(|o| busy || o.1.elapsed() < Duration::from_secs(30)).map(|o| o.0.clone())
+        };
+        if offer.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(if busy { 200 } else { 1000 }));
+        }
         let timer = self.island.timer.filter(|t| t.running());
+        let rec = crate::record::phase();
+        if rec.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        // A reminder within the hour counts down in the pill. Music keeps the
+        // pill until the last five minutes; before that it rides in a bubble.
+        let soon = next.filter(|r| !r.due() && r.left() <= Duration::from_secs(3600));
+        let counting = soon.clone().filter(|r| !now.active || r.left() <= Duration::from_secs(300));
         // Downloads: in progress, or just finished (for a few seconds).
         if self.dl_done.as_ref().is_some_and(|d| d.2.elapsed() > Duration::from_secs(6)) {
             self.dl_done = None;
@@ -1155,8 +1317,16 @@ impl App {
         // the main pill, up to two more ride beside it as round bubbles (as on
         // Apple's and OnePlus' islands).
         let mut acts: Vec<isl::Act> = Vec::new();
-        if dl_done.is_some() || dl_now.is_some() {
-            acts.push(isl::Act::Download { chromium: dl_now.as_ref().is_none_or(|d| d.chromium) });
+        // A recording leads (its stop button has to stay in reach), except for
+        // the few seconds a finished file is offered.
+        if dl_done.is_some() {
+            acts.push(isl::Act::Download { chromium: true });
+        }
+        if rec.is_some() {
+            acts.push(isl::Act::Record);
+        }
+        if let Some(d) = dl_now.as_ref() {
+            acts.push(isl::Act::Download { chromium: d.chromium });
         }
         if claude_note.is_some() || claude_run.is_some() {
             acts.push(isl::Act::Claude);
@@ -1164,10 +1334,16 @@ impl App {
         if timer.is_some() {
             acts.push(isl::Act::Timer);
         }
+        if counting.is_some() {
+            acts.push(isl::Act::Reminder);
+        }
         if now.active {
             acts.push(isl::Act::Media);
         }
-        let transient = hud.is_some() || heads.is_some() || alert.is_some();
+        if soon.is_some() && counting.is_none() {
+            acts.push(isl::Act::Reminder);
+        }
+        let transient = hud.is_some() || due.is_some() || heads.is_some() || offer.is_some() || alert.is_some();
         let bubbles: Vec<isl::Act> = if transient || expanded { Vec::new() } else { acts.iter().skip(1).take(2).copied().collect() };
         let mut bubble_click: Option<isl::Act> = None;
         let mut open_shade = false;
@@ -1187,10 +1363,15 @@ impl App {
         // A dragged pill keeps the size it was picked up at.
         let peek = if self.island.drag.is_some() { self.island.peek } else { rest };
         self.island.peek = peek;
-        let (collapsed_w, collapsed_h) = if hud.is_some() {
-            (232.0, 36.0)
+        let (collapsed_w, collapsed_h) = if let Some((kind, ..)) = hud {
+            // Volume and brightness grow into a slider; charging only shows.
+            if kind == 2 { (232.0, 36.0) } else { (300.0, 48.0) }
+        } else if due.is_some() {
+            (340.0, 104.0)
         } else if heads.is_some() {
             (340.0, 62.0)
+        } else if offer.is_some() {
+            (340.0, 104.0)
         } else if let Some(a) = alert {
             (match a {
                 Alert::CapsOn | Alert::CapsOff => 168.0,
@@ -1200,6 +1381,8 @@ impl App {
             }, 36.0)
         } else if dl_done.is_some() {
             (268.0, 44.0)
+        } else if rec.is_some() {
+            if peek { (140.0, 36.0) } else { (128.0, 32.0) }
         } else if dl_now.is_some() {
             if peek { (300.0, 40.0) } else { (124.0, 32.0) }
         } else if claude_note.is_some() {
@@ -1208,6 +1391,8 @@ impl App {
             if peek { (300.0, 36.0) } else { (if claude_sessions.len() > 1 { 136.0 } else { 112.0 }, 32.0) }
         } else if timer.is_some() {
             if peek { (168.0, 36.0) } else { (104.0, 32.0) }
+        } else if counting.is_some() {
+            if peek { (260.0, 36.0) } else { (104.0, 32.0) }
         } else if now.active {
             if peek || (fresh && self.island.drag.is_none()) { (272.0, 36.0) } else { (92.0, 32.0) }
         } else {
@@ -1282,7 +1467,7 @@ impl App {
         if over && !dwelled {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        let live = expanded || hud.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || timer.is_some() || now.playing || dots > 0.0 || claude_note.is_some() || claude_run.is_some();
+        let live = expanded || hud.is_some() || offer.is_some() || due.is_some() || soon.is_some() || heads.is_some() || alert.is_some() || dl_done.is_some() || dl_now.is_some() || rec.is_some() || timer.is_some() || now.playing || dots > 0.0 || claude_note.is_some() || claude_run.is_some();
         let file_drag = over && shell::left_button_down() && !self.island.armed;
         self.island.armed = at_top || (dwelled && live) || self.island.expanded || self.island.drag.is_some() || (self.island.armed && over);
         // Show for what is live now (music playing, a running timer, an
@@ -1293,7 +1478,7 @@ impl App {
         // A live pill rests semi-transparent so it stays out of the way, and turns solid under the pointer (the old rule faded it when hovered); idle it hides.
         // under it shows, and clicks go to the tab.
         let interactive = self.island.drag.is_some() || over && (self.island.armed || file_drag || heads.is_some() || live);
-        let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if live && !over && !expanded && !self.island.armed && heads.is_none() { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
+        let ghost = crate::motion::spring(ctx, Id::new("island_ghost"), if live && !over && !expanded && !self.island.armed && heads.is_none() && due.is_none() && offer.is_none() && hud.is_none() { 1.0 } else { 0.0 }, crate::motion::FAST).clamp(0.0, 1.0);
         if pill.expand(60.0).contains(Pos2::new(cx, cy)) || on_bubble {
             ctx.request_repaint_after(Duration::from_millis(if live || self.island.armed { 16 } else { 50 }));
         }
@@ -1332,6 +1517,13 @@ impl App {
         let lyrics = if island.lyrics_open { self.media.lyrics.lock().map(|l| l.clone()).unwrap_or_default() } else { Default::default() };
         let claude = self.claude.lock().map(|u| *u).unwrap_or_default();
         let mut lib_send: Vec<crate::library::Cmd> = Vec::new();
+        let mut hud_set: Option<f32> = None;
+        let mut hud_mute = false;
+        let mut hud_held = false;
+        // Snooze (true) or done (false) on a ringing reminder.
+        let mut answered: Option<bool> = None;
+        // Update (true) or later (false) on the new-release card.
+        let mut chose: Option<bool> = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-island"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet island");
@@ -1365,7 +1557,8 @@ impl App {
                 *ui.visuals_mut() = theme::visuals(&p, !tone.light);
                 let r = local;
                 ui.set_clip_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(ISLAND_W, ISLAND_H)));
-                let radius = (collapsed_h / 2.0 + (32.0 - collapsed_h / 2.0) * ease) as u8;
+                let round = (collapsed_h / 2.0).min(31.0);
+                let radius = (round + (32.0 - round) * ease) as u8;
                 ui.painter().rect_filled(r, CornerRadius::same(radius), tone.bg);
                 let to_local = Vec2::new(-win.left(), -lift);
                 for (i, act) in bubbles.iter().enumerate() {
@@ -1393,11 +1586,21 @@ impl App {
                             let pts: Vec<Pos2> = (0..16).map(|k| c + Vec2::angled(spin + k as f32 * 0.1) * 14.0).collect();
                             ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, p.primary)));
                         }
+                        isl::Act::Record => {
+                            ui.painter().circle_filled(c, 6.0, record_red(tone.light));
+                            ui.painter().circle_stroke(c, 11.0, Stroke::new(1.5, record_red(tone.light)));
+                        }
                         isl::Act::Timer => {
                             if let Some(tm) = timer {
                                 isl::ring(ui.painter(), c, 13.5, 2.5, 1.0 - tm.progress(), p.primary, tone.grey(50));
                             }
                             ui.painter().text(c, Align2::CENTER_CENTER, "\u{E916}", crate::shade::icon(12.0), p.primary);
+                        }
+                        isl::Act::Reminder => {
+                            if let Some(rm) = soon.as_ref() {
+                                isl::ring(ui.painter(), c, 13.5, 2.5, rm.left().as_secs_f32() / 3600.0, p.primary, tone.grey(50));
+                            }
+                            ui.painter().text(c, Align2::CENTER_CENTER, "\u{EA8F}", crate::shade::icon(12.0), p.primary);
                         }
                         isl::Act::Media => {
                             match covers.1.as_ref() {
@@ -1425,11 +1628,13 @@ impl App {
                 drag_moved |= bg.dragged();
                 drag_stopped |= bg.drag_stopped();
                 hovered = bg.hovered() || ui.rect_contains_pointer(r);
-                if bg.clicked() && !island.expanded {
+                if bg.clicked() && !island.expanded && due.is_none() && offer.is_none() {
                     if heads.is_some() {
                         open_shade = true
-                    } else if let Some(d) = dl_done.as_ref() {
+                    } else if let Some(d) = dl_done.as_ref().filter(|_| hud.is_none()) {
                         open_file = Some(d.1.clone());
+                    } else if counting.is_some() && rec.is_none() && timer.is_none() && claude_run.is_none() && claude_note.is_none() && dl_now.is_none() && alert.is_none() {
+                        bubble_click = Some(isl::Act::Reminder);
                     } else {
                         toggle = true
                     }
@@ -1484,22 +1689,100 @@ impl App {
                             (open_file, remove_file, clear_tray) = isl::tray(ui, &p, content, &island.tray, &mut get, dragging);
                         }
                     }
-                } else if let Some((kind, value, _)) = hud {
-                    // Live activity: level of volume / brightness, or charging.
+                } else if let Some((kind @ (0 | 1), value, _)) = hud {
+                    // Volume or brightness: a Material slider grown out of the pill.
                     let glyph = match kind {
                         0 if value == 0.0 => "\u{E74F}",
                         0 => "\u{E995}",
-                        1 => "\u{E706}",
-                        _ => "\u{EBB5}",
+                        _ => "\u{E706}",
                     };
-                    let accent = if kind == 2 { tone.green() } else { p.primary };
-                    ui.painter().text(Pos2::new(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(14.0), accent);
-                    let shown = crate::motion::spring(ctx, Id::new(("hud", kind)), value, crate::motion::DEFAULT).clamp(0.0, 1.0);
+                    let knob = Rect::from_center_size(Pos2::new(r.left() + 26.0, r.center().y), Vec2::splat(34.0));
+                    let icon = ui.interact(knob, Id::new("hud_icon"), if kind == 0 { Sense::click() } else { Sense::hover() });
+                    hud_mute |= icon.clicked();
+                    ui.painter().circle_filled(knob.center(), 17.0, if kind == 0 && icon.hovered() { p.primary.gamma_multiply(0.85) } else { p.primary });
+                    ui.painter().text(knob.center(), Align2::CENTER_CENTER, glyph, icon_font(14.0), p.on_primary);
+                    let (left, right) = (r.left() + 52.0, r.right() - 46.0);
+                    let grab = ui.interact(Rect::from_min_max(Pos2::new(left - 6.0, r.top()), Pos2::new(right + 6.0, r.bottom())), Id::new("hud_slider"), Sense::click_and_drag());
+                    hud_held |= grab.dragged() || grab.is_pointer_button_down_on();
+                    if (grab.clicked() || grab.dragged())
+                        && let Some(at) = grab.interact_pointer_pos()
+                    {
+                        hud_set = Some(((at.x - left) / (right - left).max(1.0)).clamp(0.0, 1.0));
+                    }
+                    // Dragging follows the pointer; keys glide to the new level.
+                    let target = hud_set.unwrap_or(value);
+                    let shown = if grab.dragged() { target } else { crate::motion::spring(ctx, Id::new(("hud", kind)), target, crate::motion::FAST).clamp(0.0, 1.0) };
+                    let x = left + 3.0 + (right - left - 6.0) * shown;
+                    let bar = |from: f32, to: f32, col: Color32, round: CornerRadius| {
+                        if to - from > 1.0 {
+                            ui.painter().rect_filled(Rect::from_min_max(Pos2::new(from, r.center().y - 8.0), Pos2::new(to, r.center().y + 8.0)), round, col);
+                        }
+                    };
+                    bar(left, x - 6.0, p.primary, CornerRadius { nw: 8, sw: 8, ne: 2, se: 2 });
+                    bar(x + 6.0, right, tone.grey(56), CornerRadius { nw: 2, sw: 2, ne: 8, se: 8 });
+                    ui.painter().rect_filled(Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::new(4.0, if hud_held { 30.0 } else { 26.0 })), CornerRadius::same(2), p.primary);
+                    ui.painter().text(Pos2::new(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, format!("{}", (target * 100.0).round() as i32), crate::shade::medium(13.0), tone.ink());
+                } else if let Some((_, value, _)) = hud {
+                    // Live activity: charging.
+                    ui.painter().text(Pos2::new(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, "\u{EBB5}", icon_font(14.0), tone.green());
+                    let shown = crate::motion::spring(ctx, Id::new("hud_charge"), value, crate::motion::DEFAULT).clamp(0.0, 1.0);
                     let track = Rect::from_min_max(Pos2::new(r.left() + 38.0, r.center().y - 2.5), Pos2::new(body.right() - 44.0, r.center().y + 2.5));
                     ui.painter().rect_filled(track, CornerRadius::same(3), tone.grey(60));
-                    ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown, track.bottom())), CornerRadius::same(3), accent);
-                    let label = if kind == 2 { format!("{}%", (value * 100.0).round() as i32) } else { format!("{}", (value * 100.0).round() as i32) };
-                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, label, crate::shade::medium(12.5), tone.ink());
+                    ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(track.left() + track.width() * shown, track.bottom())), CornerRadius::same(3), tone.green());
+                    ui.painter().text(Pos2::new(body.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, format!("{}%", (value * 100.0).round() as i32), crate::shade::medium(12.5), tone.ink());
+                } else if let Some(rm) = due.as_ref() {
+                    let c = Pos2::new(r.left() + 32.0, r.top() + 32.0);
+                    ui.painter().circle_filled(c, 18.0, p.primary);
+                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{EA8F}", icon_font(15.0), p.on_primary);
+                    let late = crate::reminders::now().saturating_sub(rm.at);
+                    let label = if late >= 60 { format!("Reminder \u{00B7} {} ago", crate::reminders::span(late)) } else { "Reminder".to_owned() };
+                    let x = r.left() + 62.0;
+                    crate::sheets::line(ui.painter(), Pos2::new(x, r.top() + 22.0), &label, crate::shade::text(11.0), tone.grey(170), r.right() - x - 18.0);
+                    crate::sheets::line(ui.painter(), Pos2::new(x, r.top() + 41.0), &rm.text, crate::shade::medium(15.0), tone.ink(), r.right() - x - 18.0);
+                    let done = Rect::from_min_size(Pos2::new(r.right() - 106.0, r.bottom() - 44.0), Vec2::new(92.0, 32.0));
+                    let snooze = Rect::from_min_size(Pos2::new(done.left() - 146.0, done.top()), Vec2::new(138.0, 32.0));
+                    for (rect, label, later) in [(snooze, "Snooze 10 min", true), (done, "Done", false)] {
+                        let resp = ui.interact(rect, Id::new(("reminder", later)), Sense::click());
+                        let (fill, ink) = if later { (tone.grey(if resp.hovered() { 56 } else { 40 }), tone.ink()) } else { (if resp.hovered() { p.primary.gamma_multiply(0.85) } else { p.primary }, p.on_primary) };
+                        ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, crate::shade::medium(13.0), ink);
+                        if resp.clicked() {
+                            answered = Some(later);
+                        }
+                    }
+                } else if let Some(version) = offer.as_ref() {
+                    use crate::update::State;
+                    let c = Pos2::new(r.left() + 32.0, r.top() + 32.0);
+                    ui.painter().circle_filled(c, 18.0, p.primary);
+                    ui.painter().text(c, Align2::CENTER_CENTER, "\u{E896}", icon_font(15.0), p.on_primary);
+                    let x = r.left() + 62.0;
+                    let title = format!("Monet {version}");
+                    let under = match &news {
+                        State::Downloading(_, done) => format!("Downloading\u{2026} {}%", (done * 100.0) as u32),
+                        State::Installing => "Installing. Back in a moment.".to_owned(),
+                        State::Failed(e, _) => e.clone(),
+                        _ => "A new version is ready".to_owned(),
+                    };
+                    crate::sheets::line(ui.painter(), Pos2::new(x, r.top() + 22.0), &title, crate::shade::medium(15.0), tone.ink(), r.right() - x - 18.0);
+                    crate::sheets::line(ui.painter(), Pos2::new(x, r.top() + 41.0), &under, crate::shade::text(11.5), tone.grey(170), r.right() - x - 18.0);
+                    if let State::Downloading(_, done) = &news {
+                        let track = Rect::from_min_max(Pos2::new(r.left() + 20.0, r.bottom() - 30.0), Pos2::new(r.right() - 20.0, r.bottom() - 24.0));
+                        ui.painter().rect_filled(track, CornerRadius::same(3), tone.grey(60));
+                        ui.painter().rect_filled(Rect::from_min_size(track.min, Vec2::new(track.width() * done, track.height())), CornerRadius::same(3), p.primary);
+                    } else if !matches!(news, State::Installing) {
+                        let go = Rect::from_min_size(Pos2::new(r.right() - 120.0, r.bottom() - 44.0), Vec2::new(106.0, 32.0));
+                        let later = Rect::from_min_size(Pos2::new(go.left() - 92.0, go.top()), Vec2::new(84.0, 32.0));
+                        let again = matches!(news, State::Failed(..));
+                        for (rect, label, now_) in [(later, "Later", false), (go, if again { "Try again" } else { "Update" }, true)] {
+                            let resp = ui.interact(rect, Id::new(("update-card", now_)), Sense::click());
+                            let (fill, ink) = if now_ { (if resp.hovered() { p.primary.gamma_multiply(0.85) } else { p.primary }, p.on_primary) } else { (tone.grey(if resp.hovered() { 56 } else { 40 }), tone.ink()) };
+                            ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, crate::shade::medium(13.0), ink);
+                            if resp.clicked() {
+                                chose = Some(now_);
+                            }
+                        }
+                    }
                 } else if let Some(it) = heads.as_ref() {
                     // Heads-up notification.
                     let ic = Rect::from_center_size(Pos2::new(r.left() + 31.0, r.center().y), Vec2::splat(32.0));
@@ -1527,6 +1810,7 @@ impl App {
                         Alert::Colour(c) => ("", format!("{} copied", crate::capture::hex(c)), tone.ink()),
                         Alert::TextCopied(n) => ("\u{E8E9}", if n == 1 { "Copied 1 line of text".into() } else { format!("Copied {n} lines of text") }, tone.ink()),
                         Alert::NoText => ("\u{E8E9}", "No text found there".into(), tone.grey(150)),
+                        Alert::RecordFailed => ("\u{E783}", "Couldn't record".into(), tone.ink()),
                         Alert::Awake(on) => ("\u{E7F4}", if on { "Keep awake on".into() } else { "Keep awake off".into() }, if on { tone.ink() } else { tone.grey(150) }),
                     };
                     let c = Pos2::new(r.left() + 19.0, r.center().y);
@@ -1550,11 +1834,53 @@ impl App {
                             ui.painter().text(ic.center(), Align2::CENTER_CENTER, "\u{E73E}", icon_font(11.0), p.on_primary);
                         }
                     }
-                    ui.painter().text(Pos2::new(r.left() + 42.0, r.center().y - 8.0), Align2::LEFT_CENTER, "Downloaded", crate::shade::text(10.5), p.primary);
+                    let ours = dl_done.as_ref().is_some_and(|d| crate::record::folder().is_some_and(|f| d.1.starts_with(f)));
+                    ui.painter().text(Pos2::new(r.left() + 42.0, r.center().y - 8.0), Align2::LEFT_CENTER, if ours { "Recording saved" } else { "Downloaded" }, crate::shade::text(10.5), p.primary);
                     crate::sheets::line(ui.painter(), Pos2::new(r.left() + 42.0, r.center().y + 8.0), name, crate::shade::medium(12.5), tone.ink(), (body.right() - 70.0 - r.left() - 42.0).max(0.0));
                     let chip = Rect::from_min_size(Pos2::new(body.right() - 60.0, r.center().y - 13.0), Vec2::new(52.0, 26.0));
                     ui.painter().rect_filled(chip, CornerRadius::same(13), p.primary);
                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, "Open", crate::shade::medium(12.0), p.on_primary);
+                } else if let Some(phase) = rec {
+                    // Recording: a red dot, the time, and a button that stops it
+                    // (or calls it off while it is still counting down).
+                    use crate::record::Phase;
+                    let red = record_red(tone.light);
+                    let c = Pos2::new(r.left() + 17.0, r.center().y);
+                    let label = match phase {
+                        Phase::Counting(n) => {
+                            ui.painter().circle_stroke(c, 5.0, Stroke::new(2.0, red));
+                            format!("In {n}")
+                        }
+                        Phase::Recording(d) => {
+                            let pulse = 0.65 + 0.35 * (ctx.input(|i| i.time) as f32 * 3.0).sin();
+                            ui.painter().circle_filled(c, 5.5, red.gamma_multiply(pulse));
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                            let s = d.as_secs();
+                            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{:02}:{:02}", s / 60, s % 60) }
+                        }
+                        Phase::Saving => {
+                            ui.painter().circle_filled(c, 5.5, tone.grey(150));
+                            "Saving\u{2026}".into()
+                        }
+                    };
+                    ui.painter().text(Pos2::new(c.x + 14.0, r.center().y), Align2::LEFT_CENTER, label, crate::shade::medium(12.5), tone.ink());
+                    if phase != Phase::Saving {
+                        let counting_down = matches!(phase, Phase::Counting(_));
+                        let at = Pos2::new(body.right() - 12.0, r.center().y);
+                        let resp = ui.interact(Rect::from_center_size(at, Vec2::splat(26.0)), Id::new("isl-rec-stop"), Sense::click());
+                        let size = if resp.hovered() { 12.0 } else { 11.0 };
+                        if counting_down {
+                            ui.painter().circle_filled(at, size, tone.grey(44));
+                            ui.painter().text(at, Align2::CENTER_CENTER, "\u{E711}", crate::shade::icon(10.0), tone.ink());
+                        } else {
+                            ui.painter().circle_filled(at, size, red);
+                            ui.painter().rect_filled(Rect::from_center_size(at, Vec2::splat(8.0)), CornerRadius::same(2), Color32::WHITE);
+                        }
+                        if resp.clicked() {
+                            crate::record::stop();
+                        }
+                        resp.on_hover_text(if counting_down { "Cancel" } else { "Stop recording" });
+                    }
                 } else if let Some(d) = dl_now.as_ref() {
                     // In progress: an indeterminate ring (browsers keep the total
                     // to themselves) and the size; the name and speed on hover.
@@ -1622,6 +1948,14 @@ impl App {
                         ui.painter().text(Pos2::new(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, "Focus", crate::shade::medium(12.5), tone.ink());
                     }
                     ui.painter().text(Pos2::new(body.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, crate::island::mmss(tm.remaining()), crate::shade::bold(13.0), p.primary);
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                } else if let Some(rm) = counting.as_ref() {
+                    let c = Pos2::new(r.left() + 17.0, r.center().y);
+                    crate::island::ring(ui.painter(), c, 8.0, 2.5, rm.left().as_secs_f32() / 3600.0, p.primary, tone.grey(55));
+                    if peek {
+                        crate::sheets::line(ui.painter(), Pos2::new(r.left() + 34.0, r.center().y), &rm.text, crate::shade::medium(12.5), tone.ink(), body.right() - r.left() - 94.0);
+                    }
+                    ui.painter().text(Pos2::new(body.right() - 12.0, r.center().y), Align2::RIGHT_CENTER, crate::island::mmss(rm.left()), crate::shade::bold(13.0), p.primary);
                     ctx.request_repaint_after(Duration::from_millis(250));
                 } else if now.active {
                     let art = Rect::from_center_size(Pos2::new(r.left() + 17.0, r.center().y), Vec2::splat(22.0));
@@ -1711,6 +2045,33 @@ impl App {
             self.island.tray.clear();
             save_tray(&self.island.tray);
         }
+        // The level slider: apply what was dragged and keep it up while in use.
+        if let Some((kind @ (0 | 1), value, _)) = self.hud {
+            let mut value = value;
+            if let Some(v) = hud_set {
+                value = v;
+                if kind == 0 {
+                    self.vol_target = Some((v, false, Instant::now()));
+                    self.system.send(crate::system::Cmd::Volume(v));
+                } else {
+                    self.system.send(crate::system::Cmd::Brightness(v));
+                }
+            }
+            if hud_mute && kind == 0 {
+                let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
+                let muted = !self.vol_target.filter(|t| t.2.elapsed() < Duration::from_millis(1500)).map_or(st.muted, |t| t.1);
+                let level = self.vol_target.map_or(st.volume, |t| t.0);
+                self.vol_target = Some((level, muted, Instant::now()));
+                value = if muted { 0.0 } else { level };
+                self.system.send(crate::system::Cmd::ToggleMute);
+            }
+            if let Some(hud) = self.hud.as_mut() {
+                hud.1 = value;
+                if hovered || hud_held || hud_set.is_some() || hud_mute {
+                    hud.2 = Instant::now();
+                }
+            }
+        }
         // Collapse once the pointer has been away a moment.
         if self.island.expanded {
             if hovered || dragging {
@@ -1724,6 +2085,35 @@ impl App {
                 }
             }
         }
+        match chose {
+            Some(true) => crate::update::install(),
+            Some(false) => {
+                if let Some((v, _)) = self.island.offer.take() {
+                    self.update_skipped = v.clone();
+                    let mut c = apps::load_config();
+                    c.update_skipped = v;
+                    apps::save_config(&c);
+                }
+            }
+            None => {}
+        }
+        if let Some(snooze) = answered
+            && let Some((r, _)) = self.island.ringing.take()
+        {
+            crate::reminders::remove(&r);
+            if snooze {
+                crate::reminders::add(600, &r.text);
+            }
+        }
+        // A counting reminder opens the launcher's list, where it can be
+        // cancelled.
+        if bubble_click == Some(isl::Act::Reminder) {
+            bubble_click = None;
+            if !self.launcher.open {
+                self.toggle_launcher();
+            }
+            self.launcher.query = "remind".to_owned();
+        }
         if toggle {
             self.island.expanded = true;
             // Open on what matters now.
@@ -1732,8 +2122,8 @@ impl App {
         if let Some(a) = bubble_click {
             self.island.expanded = true;
             self.island.tab = match a {
-                isl::Act::Claude => Tab::System,
-                isl::Act::Timer => Tab::Timer,
+                isl::Act::Claude | isl::Act::Record => Tab::System,
+                isl::Act::Timer | isl::Act::Reminder => Tab::Timer,
                 isl::Act::Media => Tab::Media,
                 isl::Act::Download { .. } => Tab::Tray,
             };
@@ -1786,6 +2176,8 @@ impl App {
         let vals = (self.config_autohide.clone(), self.island_autohide, self.claude_activity, place);
         let wall = self.wall_seed;
         let widgets = self.board.on.clone();
+        let check_updates = self.check_updates;
+        let alt_tab = self.alt_tab;
         let (island_theme, clock_style, clock_seconds, clock_24h) = (self.island_theme.clone(), self.clock_style.clone(), self.clock_seconds, self.clock_24h);
         ctx.show_viewport_immediate(ViewportId::from_hash_of("monet-settings"), builder, |vui, _| {
             let ctx = vui.ctx().clone();
@@ -1795,7 +2187,7 @@ impl App {
                 close = true;
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
-                let v = crate::settings::Values { autohide: &vals.0, island_autohide: vals.1, island_place: vals.3, claude_activity: vals.2, island_theme: &island_theme, clock_style: &clock_style, clock_seconds, clock_24h, library: &lib, widgets: &widgets };
+                let v = crate::settings::Values { alt_tab, check_updates, autohide: &vals.0, island_autohide: vals.1, island_place: vals.3, claude_activity: vals.2, island_theme: &island_theme, clock_style: &clock_style, clock_seconds, clock_24h, library: &lib, widgets: &widgets };
                 out = crate::settings::show(ui, &p, &mut page, &mut look, wall, &v);
             });
         });
@@ -1814,7 +2206,7 @@ impl App {
         }
         // Read only when something changes: this runs on every frame.
         let touched = out.autohide.is_some() || out.island_autohide.is_some() || out.claude_activity.is_some() || out.widgets.is_some() || out.tidy_widgets || out.island_place.is_some()
-            || out.island_theme.is_some() || out.clock_style.is_some() || out.clock_seconds.is_some() || out.clock_24h.is_some();
+            || out.alt_tab.is_some() || out.check_updates.is_some() || out.island_theme.is_some() || out.clock_style.is_some() || out.clock_seconds.is_some() || out.clock_24h.is_some();
         let mut c = if touched { apps::load_config() } else { apps::Config::default() };
         let mut dirty = false;
         if let Some(a) = out.autohide {
@@ -1825,6 +2217,17 @@ impl App {
         if let Some(a) = out.island_autohide {
             c.island_autohide = a;
             self.island_autohide = a;
+            dirty = true;
+        }
+        if let Some(a) = out.alt_tab {
+            // The keyboard helper rereads this within a few seconds.
+            c.alt_tab = a;
+            self.alt_tab = a;
+            dirty = true;
+        }
+        if let Some(a) = out.check_updates {
+            c.check_updates = a;
+            self.check_updates = a;
             dirty = true;
         }
         if let Some(a) = out.claude_activity {
@@ -1922,6 +2325,8 @@ impl App {
             clock_style: self.clock_style.clone(),
             clock_seconds: self.clock_seconds,
             clock_24h: self.clock_24h,
+            next: up_next(),
+            agenda: crate::agenda::revision(),
             ..Default::default()
         };
         if let Ok(n) = self.media.now.lock() {
@@ -2211,7 +2616,9 @@ impl App {
             return;
         }
         let p = self.pal();
-        let (sw, sh) = screen(ctx);
+        let (_, at, ppp) = self.popup_home;
+        let (sw, sh) = (at.width / ppp, at.height / ppp);
+        let origin = Vec2::new(at.left / ppp, at.top / ppp);
         let cols = 4usize;
         let rows = self.downloads.len().div_ceil(cols).clamp(1, 3);
         let (w, h) = (cols as f32 * 104.0 + 36.0, rows as f32 * 112.0 + 92.0);
@@ -2226,7 +2633,7 @@ impl App {
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size([w, h])
-            .with_position([x, y]);
+            .with_position(Pos2::new(x, y) + origin);
         let files = self.downloads.clone();
         let mut icons: Vec<Option<TextureHandle>> = files.iter().map(|f| self.icon(ctx, &f.path)).collect();
         let mut close = false;
@@ -2238,7 +2645,7 @@ impl App {
             let ctx = vui.ctx().clone();
             shell::clean_window("Monet downloads");
             show_when_ready(vui.ctx());
-            place(&ctx, "downloads", Pos2::new(x, y), Some(Vec2::new(w, h)));
+            place(&ctx, "downloads", Pos2::new(x, y) + origin, Some(Vec2::new(w, h)));
             if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
@@ -2325,7 +2732,8 @@ impl App {
 
     /// Live thumbnails of the hovered app's windows, above its dock icon.
     fn previews(&mut self, ctx: &egui::Context) {
-        let gone = self.panel_open || self.launcher.open || !self.dock_visible;
+        let (k, at, ppp) = self.popup_home;
+        let gone = self.panel_open || self.launcher.open || !self.docks.get(k).is_some_and(|d| d.visible);
         let Some((exe, anchor)) = self.preview.clone().filter(|_| !gone) else {
             self.preview = None;
             self.thumbs.clear();
@@ -2342,8 +2750,8 @@ impl App {
             return;
         }
         let p = self.pal();
-        let (sw, sh) = screen(ctx);
-        let ppp = ctx.pixels_per_point().max(0.5);
+        let (sw, sh) = (at.width / ppp, at.height / ppp);
+        let origin = Vec2::new(at.left / ppp, at.top / ppp);
         // As many cards as fit the screen (at high scaling fewer do).
         let n = entry.windows.len().min(5).min((((sw - 38.0) / 242.0) as usize).max(1));
         let (card_w, thumb_h) = (232.0, 136.0);
@@ -2352,7 +2760,7 @@ impl App {
         let y = sh - DOCK_H - h + 14.0;
         // Close once the pointer has left both the icon and the previews for a moment.
         let (cx, cy) = shell::cursor();
-        let (cx, cy) = (cx / ppp, cy / ppp);
+        let (cx, cy) = ((cx - at.left) / ppp, (cy - at.top) / ppp);
         if cx >= x && cx <= x + w && cy >= y && cy <= y + h {
             self.preview_seen = Instant::now();
         }
@@ -2371,7 +2779,7 @@ impl App {
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size([w, h])
-            .with_position([x, y]);
+            .with_position(Pos2::new(x, y) + origin);
         let mut focus: Option<isize> = None;
         let mut close_win: Option<isize> = None;
         let icon = self.icon(ctx, &exe);
@@ -2383,7 +2791,7 @@ impl App {
             shell::clean_window("Monet previews");
             show_when_ready(vui.ctx());
             shell::make_noactivate("Monet previews");
-            place(&ctx, "previews", Pos2::new(x, y), Some(Vec2::new(w, h)));
+            place(&ctx, "previews", Pos2::new(x, y) + origin, Some(Vec2::new(w, h)));
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(vui, |ui| {
                 let r = ui.max_rect().shrink(6.0);
                 let r = Rect::from_min_max(r.min + Vec2::new(0.0, (1.0 - enter) * 12.0), r.max);
@@ -2595,8 +3003,10 @@ impl App {
             if !list_mode && !emoji_mode && key(egui::Key::Enter) {
                 // A sum wins over apps; with no app left, the first suggestion runs.
                 match (extras.first(), flat.get(selected)) {
-                    (Some(e @ crate::launcher::Extra::Calc(..)), _) => extra_run = Some(e.clone()),
+                    (Some(e @ (crate::launcher::Extra::Calc(..) | crate::launcher::Extra::Remind(..))), _) => extra_run = Some(e.clone()),
                     (_, Some(item)) => launch = Some(item.path.clone()),
+                    // Enter never cancels a reminder; that takes a click.
+                    (Some(crate::launcher::Extra::Pending(_)), None) => {}
                     (Some(e), None) => extra_run = Some(e.clone()),
                     (None, None) => {}
                 }
@@ -2703,10 +3113,12 @@ impl App {
                             ui.vertical_centered(|ui| ui.label(egui::RichText::new("No emoji found").color(p.on_variant).size(15.0)));
                         }
                     }
-                    // A sum answers first; other suggestions follow the apps.
-                    let (calc, rest): (Vec<_>, Vec<_>) = extras.iter().cloned().partition(|e| matches!(e, crate::launcher::Extra::Calc(..)));
-                    if !calc.is_empty() {
-                        extra_rows(ui, &p, grid.width(), &calc, &mut extra_run, &query, &mut icon_loader, None);
+                    // A sum or a new reminder answers first; other suggestions
+                    // follow the apps.
+                    let (first, rest): (Vec<_>, Vec<_>) = extras.iter().cloned().partition(|e| matches!(e, crate::launcher::Extra::Calc(..) | crate::launcher::Extra::Remind(..)));
+                    if !first.is_empty() {
+                        let top = matches!(first.first(), Some(crate::launcher::Extra::Remind(..))).then_some(0);
+                        extra_rows(ui, &p, grid.width(), &first, &mut extra_run, &query, &mut icon_loader, top);
                     }
                     let mut index = 0usize;
                     for (title, list) in &sections {
@@ -2781,7 +3193,7 @@ impl App {
                         // With no app to open, Enter runs the first row: show it.
                         let target = if list_mode {
                             Some(selected)
-                        } else if count == 0 && !matches!(extras.first(), Some(crate::launcher::Extra::Calc(..))) {
+                        } else if count == 0 && !matches!(extras.first(), Some(crate::launcher::Extra::Calc(..) | crate::launcher::Extra::Remind(..) | crate::launcher::Extra::Pending(_))) {
                             Some(0)
                         } else {
                             None
@@ -2833,9 +3245,18 @@ impl App {
             use crate::launcher::Extra;
             match e {
                 Extra::Calc(_, v) => {
-                    crate::clipboard::set_text(&v);
-                    ctx.data_mut(|d| d.insert_temp(Id::new("calc-copied"), Instant::now()));
+                    // "Getting rates" is not an answer worth copying.
+                    if !crate::currency::is_status(&v) {
+                        crate::clipboard::set_text(&v);
+                        ctx.data_mut(|d| d.insert_temp(Id::new("calc-copied"), Instant::now()));
+                    }
                 }
+                Extra::Remind(secs, text) => {
+                    crate::reminders::add(secs, &text);
+                    close = true;
+                }
+                Extra::Pending(Some(r)) => crate::reminders::remove(&r),
+                Extra::Pending(None) => {}
                 Extra::Setting(_, uri, _) => {
                     shell::open(uri);
                     close = true;
@@ -3241,6 +3662,16 @@ impl App {
                 shell::keep_awake(self.awake);
                 self.island.alert = Some((Alert::Awake(self.awake), Instant::now()));
             }
+            Some("monet:record") => {
+                if crate::record::phase().is_some() {
+                    crate::record::stop();
+                } else {
+                    // The panel gets out of the way during the countdown.
+                    close = true;
+                    let ctx = ctx.clone();
+                    crate::record::start(move || ctx.request_repaint());
+                }
+            }
             Some("monet:pick") => {
                 close = true;
                 self.grab_pending = Some((Grab::Pick, Instant::now()));
@@ -3293,6 +3724,8 @@ impl App {
         if let Some(action) = power_run {
             close = true;
             self.power_open = false;
+            // The file is only playable once it has been closed properly.
+            crate::record::finish();
             shell::power(action);
         }
         for id in dismiss {
@@ -3357,6 +3790,56 @@ impl App {
     }
 
     /// Volume, brightness and charger changes show as a live activity in the island.
+    /// Volume keys, taken from Windows by the hook.
+    /// Alt+Tab: Monet's own switcher.
+    fn alt_tabbing(&mut self, ctx: &egui::Context) {
+        if self.switcher.keys(&crate::hook::take_switch()) {
+            // Everything else gets out of the way.
+            self.launcher.open = false;
+            self.preview = None;
+            self.thumbs.clear();
+            self.stack_open = None;
+            if self.panel_open {
+                self.toggle_panel();
+            }
+        }
+        if !self.switcher.is_open() {
+            return;
+        }
+        let mut icons = Vec::new();
+        for exe in self.switcher.apps() {
+            if let Some(t) = self.icon(ctx, &exe) {
+                icons.push((exe, t));
+            }
+        }
+        let p = self.pal();
+        self.switcher.show(ctx, p, screen(ctx), &icons);
+    }
+
+    fn volume_keys(&mut self) {
+        let (steps, mute) = crate::hook::take_volume();
+        if steps == 0 && !mute {
+            return;
+        }
+        let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
+        let (mut level, mut muted) = match self.vol_target {
+            Some((v, m, at)) if at.elapsed() < Duration::from_millis(1500) => (v, m),
+            _ => (st.volume, st.muted),
+        };
+        if mute {
+            muted = !muted;
+            self.system.send(crate::system::Cmd::ToggleMute);
+        }
+        if steps != 0 {
+            // Windows' own step: 2 %.
+            level = ((level * 50.0).round() + steps as f32).clamp(0.0, 50.0) / 50.0;
+            muted = false;
+            self.system.send(crate::system::Cmd::Volume(level));
+        }
+        self.vol_target = Some((level, muted, Instant::now()));
+        self.hud = Some((0, if muted { 0.0 } else { level }, Instant::now()));
+    }
+
     fn watch_system(&mut self) {
         let st = self.system.state.lock().map(|s| *s).unwrap_or_default();
         let now = (st.volume, st.muted, st.brightness, st.charging);
@@ -3365,7 +3848,9 @@ impl App {
             && last != now
             && self.started.elapsed() > Duration::from_secs(4)
         {
-            if (last.0 - now.0).abs() > 0.001 || last.1 != now.1 {
+            // While Monet is setting the volume, what it asked for is shown.
+            let ours = self.vol_target.is_some_and(|t| t.2.elapsed() < Duration::from_millis(1500));
+            if !ours && ((last.0 - now.0).abs() > 0.001 || last.1 != now.1) {
                 self.hud = Some((0, if st.muted { 0.0 } else { st.volume }, Instant::now()));
             } else if last.2 != now.2 {
                 self.hud = Some((1, st.brightness.unwrap_or(0.0), Instant::now()));
@@ -3553,7 +4038,7 @@ fn notification_group(ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette, app: 
 /// count, the tray the hidden taskbar used to show. Opens the shade.
 fn status_pill(ui: &mut egui::Ui, p: &Palette, rect: Rect, sys: &crate::system::System, notes: usize, open: bool) -> egui::Response {
     let st = sys.state.lock().map(|s| *s).unwrap_or_default();
-    let id = Id::new("status-pill");
+    let id = Id::new(("status-pill", ui.ctx().viewport_id()));
     let resp = ui.interact(rect, id, Sense::click());
     let ctx = ui.ctx().clone();
     let on = crate::motion::spring(&ctx, id.with("on"), if open { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
@@ -3629,7 +4114,17 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             let hover = crate::motion::spring(&ctx, Id::new("calc-hover"), if resp.hovered() { 1.0 } else { 0.0 }, crate::motion::EFFECTS);
             ui.painter().rect_filled(card, CornerRadius::same(28), crate::shade::mix(p.primary_container, p.primary, 0.08 * hover));
             ui.painter().text(card.left_top() + Vec2::new(30.0, 20.0), Align2::LEFT_TOP, expr, crate::shade::text(15.0), p.on_primary_container.gamma_multiply(0.75));
-            ui.painter().text(card.left_bottom() + Vec2::new(30.0, -14.0), Align2::LEFT_BOTTOM, format!("= {value}"), crate::shade::bold(40.0), p.on_primary_container);
+            let waiting = crate::currency::is_status(value);
+            let (shown, size) = if waiting { (value.clone(), 24.0) } else { (format!("= {value}"), 40.0) };
+            ui.painter().text(card.left_bottom() + Vec2::new(30.0, -14.0), Align2::LEFT_BOTTOM, shown, crate::shade::bold(size), p.on_primary_container);
+            if waiting {
+                // The rates arrive on a background thread.
+                ctx.request_repaint_after(Duration::from_millis(250));
+                if resp.clicked() {
+                    *run = Some(e.clone());
+                }
+                continue;
+            }
             let copied = ctx.data(|d| d.get_temp::<Instant>(Id::new("calc-copied"))).is_some_and(|t| t.elapsed() < Duration::from_millis(1600));
             let hint = if copied { "\u{E73E}  Copied" } else { "Enter to copy" };
             let chip = Rect::from_min_size(Pos2::new(card.right() - 150.0, card.center().y - 18.0), Vec2::new(126.0, 36.0));
@@ -3656,6 +4151,14 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             Extra::Snippet(k, t) => ("Snippets", t.split_whitespace().collect::<Vec<_>>().join(" "), format!(";{k}  \u{00B7}  Enter to copy"), '\u{E70F}'),
             Extra::Link(t, url, g) => ("Quicklinks", t.clone(), url.split('/').nth(2).unwrap_or("").to_owned(), *g),
             Extra::Web(q) => ("Web", format!("Search the web for \u{201C}{q}\u{201D}"), "Google".to_owned(), '\u{E774}'),
+            Extra::Remind(secs, text) => {
+                let when = crate::reminders::when(*secs, crate::reminders::day_secs());
+                let mut when = when.chars();
+                let when: String = when.next().into_iter().flat_map(char::to_uppercase).chain(when).collect();
+                ("Reminder", format!("Remind: {text}"), format!("{when}  \u{00B7}  Enter to set"), '\u{EA8F}')
+            }
+            Extra::Pending(Some(r)) => ("Reminders", r.text.clone(), format!("Due in {}  \u{00B7}  Click to cancel", crate::reminders::span(r.left().as_secs())), '\u{E916}'),
+            Extra::Pending(None) => ("Reminders", "Set a reminder".to_owned(), "Try: remind me in 20 min to call".to_owned(), '\u{EA8F}'),
             Extra::Calc(..) => unreachable!(),
         };
         if kind != last_kind {
@@ -3692,6 +4195,9 @@ fn extra_rows(ui: &mut egui::Ui, p: &Palette, width: f32, extras: &[crate::launc
             Extra::Clip(..) | Extra::Snippet(..) => "\u{E8C8}",
             Extra::Window(..) => "\u{E8A7}",
             Extra::Command(..) => "\u{E768}",
+            Extra::Remind(..) => "\u{E710}",
+            Extra::Pending(Some(_)) => "\u{E711}",
+            Extra::Pending(None) => "",
             _ => "\u{E8A7}",
         };
         ui.painter().text(Pos2::new(row.right() - 22.0, row.center().y), Align2::CENTER_CENTER, end, icon_font(13.0), p.on_variant.gamma_multiply(0.5 + 0.5 * hover));
@@ -3745,11 +4251,11 @@ impl Island {
 }
 
 /// The Segoe icon font Windows ships (registered by `theme::install_fonts`).
-fn icon_font(size: f32) -> FontId {
+pub(crate) fn icon_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("icons".into()))
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_owned() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
@@ -3785,6 +4291,31 @@ fn hour_minute() -> (u16, u16) {
     // SAFETY: plain query returning a struct.
     let t = unsafe { GetLocalTime() };
     (t.wHour, t.wMinute)
+}
+
+/// What At a Glance shows after the weather: the reminder or meeting that
+/// comes first, as long as it is today or tomorrow. A day-long event fills
+/// in when there is neither.
+fn up_next() -> Option<(String, String)> {
+    let now = crate::reminders::now();
+    let (meeting, all_day) = crate::agenda::next();
+    let reminder = crate::reminders::next().map(|r| (r.at, r.text));
+    let first = [reminder, meeting.map(|e| (e.start, e.title))].into_iter().flatten().min_by_key(|(at, _)| *at);
+    let day = crate::reminders::day_secs();
+    match first.filter(|(at, _)| day + at.saturating_sub(now) < 2 * 86_400) {
+        Some((at, title)) => {
+            let left = at.saturating_sub(now);
+            let when = if left == 0 { "Now".to_owned() } else { crate::reminders::when(left, day) };
+            Some((capitalised(&when), title))
+        }
+        None => all_day.map(|e| ("Today".to_owned(), e.title)),
+    }
+}
+
+/// "in 20 min" reads as a label once it starts with a capital.
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn clock_text() -> String {

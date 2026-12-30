@@ -42,6 +42,8 @@ Name: "{autodesktop}\Monet"; Filename: "{app}\monet.exe"; IconFilename: "{app}\m
 Filename: "{app}\monet.exe"; Parameters: "--autostart on"; Flags: runhidden; Tasks: startup
 Filename: "{app}\monet.exe"; Parameters: "--autostart off"; Flags: runhidden; Tasks: not startup
 Filename: "{app}\monet.exe"; Description: "Start Monet now"; Flags: nowait postinstall skipifsilent
+; An update from inside Monet is silent, and brings Monet back itself.
+Filename: "{app}\monet.exe"; Flags: nowait; Check: Relaunch
 
 [UninstallRun]
 Filename: "{app}\monet.exe"; Parameters: "--autostart off"; Flags: runhidden; RunOnceId: "Autostart"
@@ -49,6 +51,11 @@ Filename: "{app}\monet.exe"; Parameters: "--autostart off"; Flags: runhidden; Ru
 Filename: "{app}\monet.exe"; Parameters: "--show-taskbar"; Flags: runhidden; RunOnceId: "ShowTaskbar"
 
 [Code]
+function Relaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
 procedure StopMonet();
 var
   code: Integer;

@@ -204,6 +204,7 @@ fn tile(ui: &mut egui::Ui, p: &Palette, rect: Rect, t: &Tile) -> egui::Response 
             s => s,
         },
         "shot" => "Screenshot",
+        "record" => if on { "Stop" } else { "Record" },
         "hotspot" => "Hotspot",
         "awake" => "Keep awake",
         "pick" => "Pick colour",
@@ -303,6 +304,7 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
         }
     }).or_else(|| on_off(st.bluetooth));
     let modes = ["Best efficiency", "Balanced", "Best performance"];
+    let recording = crate::record::phase().is_some();
     let tiles: Vec<(Tile, Option<S>, Option<&str>)> = vec![
         (Tile { id: "wifi", glyph: "\u{E701}", label: "Internet", sub: wifi_sub, on: st.wifi, wide: true }, Some(S::ToggleWifi), None),
         (Tile { id: "bt", glyph: "\u{E702}", label: "Bluetooth", sub: bt_sub, on: st.bluetooth, wide: true }, Some(S::ToggleBluetooth), None),
@@ -321,6 +323,7 @@ pub fn quick_settings(ui: &mut egui::Ui, p: &Palette, sys: &System, net: &crate:
             None,
         ),
         (Tile { id: "shot", glyph: "\u{E722}", label: "Screenshot", sub: None, on: Some(false), wide: false }, None, Some("ms-screenclip:")),
+        (Tile { id: "record", glyph: "\u{E7C8}", label: "Screen record", sub: Some(if recording { "Recording".into() } else { "Records the screen and its sound".into() }), on: Some(recording), wide: false }, None, Some("monet:record")),
         (Tile { id: "hotspot", glyph: "\u{E704}", label: "Mobile hotspot", sub: None, on: Some(false), wide: false }, None, Some("ms-settings:network-mobilehotspot")),
         (Tile { id: "awake", glyph: "\u{E7F4}", label: "Keep awake", sub: Some(if awake { "Screen stays on".into() } else { "Off".into() }), on: Some(awake), wide: false }, None, Some("monet:awake")),
         (Tile { id: "pick", glyph: "\u{E790}", label: "Colour picker", sub: None, on: Some(false), wide: false }, None, Some("monet:pick")),

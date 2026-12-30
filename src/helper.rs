@@ -82,7 +82,7 @@ fn expected(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-fn sha256(data: &[u8]) -> Option<String> {
+pub(crate) fn sha256(data: &[u8]) -> Option<String> {
     use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut out = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then(|| out.iter().map(|b| format!("{b:02x}")).collect())

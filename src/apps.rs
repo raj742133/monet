@@ -65,6 +65,15 @@ pub struct Config {
     /// The shade shows every quick-settings tile, not just the first row.
     #[serde(default)]
     pub qs_expanded: bool,
+    /// Ask GitHub now and then whether there is a newer Monet.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// The release whose notice was answered "Later".
+    #[serde(default)]
+    pub update_skipped: String,
+    /// Monet's window switcher takes Alt+Tab over from Windows.
+    #[serde(default = "yes")]
+    pub alt_tab: bool,
     /// Show what Claude Code is working on in the island.
     #[serde(default = "yes")]
     pub claude_activity: bool,
@@ -95,7 +104,7 @@ pub struct Config {
 }
 
 pub fn default_widgets() -> Vec<String> {
-    crate::widgets::ALL.iter().map(|w| w.0.to_owned()).collect()
+    crate::widgets::DEFAULT_ON.map(str::to_owned).to_vec()
 }
 
 fn yes() -> bool {
@@ -146,6 +155,9 @@ pub fn load_config() -> Config {
         island_x: 0.0,
         qs_expanded: false,
         claude_activity: true,
+        alt_tab: true,
+        check_updates: true,
+        update_skipped: String::new(),
         island_theme: default_island_theme(),
         clock_style: default_clock_style(),
         clock_seconds: true,
@@ -269,6 +281,35 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
         TRUE
     }
+}
+
+/// The windows Alt+Tab offers, most recently used first (which is the order
+/// Windows stacks them in), and whether the first is the one in front now.
+pub fn switchable() -> (Vec<(isize, String, PathBuf)>, bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetForegroundWindow, WS_EX_TOPMOST};
+    let mut found: Vec<(isize, String, PathBuf)> = Vec::new();
+    // SAFETY: `found` outlives the synchronous enumeration; plain queries.
+    let front = unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM((&mut found as *mut _) as isize));
+        GetAncestor(GetForegroundWindow(), GA_ROOTOWNER).0 as isize
+    };
+    // Always-on-top windows sit first whether or not they were used last.
+    // SAFETY: a plain query on a window handle.
+    found.sort_by_key(|w| unsafe { GetWindowLongW(HWND(w.0 as *mut _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 });
+    // Monet's settings are a window like any other.
+    if let (Some(hwnd), Ok(exe)) = (crate::preview::own_window("Monet settings"), std::env::current_exe()) {
+        found.insert(0, (hwnd, "Monet settings".into(), exe));
+        if hwnd != front {
+            let own = found.remove(0);
+            found.push(own);
+        }
+    }
+    let at = found.iter().position(|w| w.0 == front);
+    if let Some(i) = at {
+        let first = found.remove(i);
+        found.insert(0, first);
+    }
+    (found, at.is_some())
 }
 
 /// The package family of a Store app, from its install path or its
